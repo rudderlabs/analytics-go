@@ -37,7 +37,7 @@ The `Server SDK E2E` workflow validates source candidates on trusted PRs and mas
 
 ## SDK setup requirements
 
-- Set up a [RudderStack open source](https://app.rudderstack.com/signup?type=opensource) account.
+- Sign up for a [RudderStack account for self-hosting](https://app.rudderstack.com/signup?type=opensource).
 - Set up a Go source in the dashboard.
 - Copy the write key and the data plane URL. For more information, refer to the [Go SDK documentation](https://www.rudderstack.com/docs/sources/event-streams/sdks/rudderstack-go-sdk/#sdk-setup-requirements).
 
