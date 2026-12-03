@@ -19,7 +19,9 @@ func TestConfigRequiresDataPlaneUrl(t *testing.T) {
 		{"scheme and slashes only", Config{DataPlaneUrl: "https:///"}, "DataPlaneUrl"},
 		{"port without host", Config{DataPlaneUrl: "http://:8090"}, "DataPlaneUrl"},
 		{"query string", Config{DataPlaneUrl: "https://dataplane.example.com/prefix?tenant=a"}, "DataPlaneUrl"},
+		{"empty query", Config{DataPlaneUrl: "https://dataplane.example.com/prefix?"}, "DataPlaneUrl"},
 		{"fragment", Config{DataPlaneUrl: "https://dataplane.example.com/prefix#section"}, "DataPlaneUrl"},
+		{"empty fragment", Config{DataPlaneUrl: "https://dataplane.example.com/prefix#"}, "DataPlaneUrl"},
 		{"unsupported scheme", Config{DataPlaneUrl: "ftp://dataplane.example.com"}, "DataPlaneUrl"},
 		{"invalid endpoint", Config{Endpoint: "://bad"}, "Endpoint"},
 	} {

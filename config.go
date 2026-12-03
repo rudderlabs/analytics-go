@@ -135,6 +135,13 @@ func validateEndpoint(raw, field string) error {
 			Value:  raw,
 		}
 	}
+	if strings.ContainsAny(trimmed, "?#") {
+		return ConfigError{
+			Reason: "DataPlaneUrl must be a valid HTTP or HTTPS URL without query parameters or fragments",
+			Field:  field,
+			Value:  raw,
+		}
+	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil ||
 		(parsed.Scheme != "http" && parsed.Scheme != "https") ||
