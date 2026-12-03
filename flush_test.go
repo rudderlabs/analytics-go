@@ -481,3 +481,63 @@ func TestFlushEarlyReturnContinuesBackgroundDelivery(t *testing.T) {
 		t.Fatal("background retry did not deliver event after Flush returned early")
 	}
 }
+
+func TestFlushRetainsRetryableBatchForBackgroundRecovery(t *testing.T) {
+	var attempts atomic.Int64
+	failed := make(chan error, 1)
+	delivered := make(chan Message, 1)
+
+	client, err := NewWithConfig(WRITE_KEY, Config{
+		DataPlaneUrl:     DATA_PLANE_URL,
+		Interval:         time.Hour,
+		maxRetryDuration: 25 * time.Millisecond,
+		RetryAfter:       func(int) time.Duration { return 40 * time.Millisecond },
+		Logger:           testLogger{t.Logf, t.Logf},
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			if attempts.Add(1) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Status:     "503 Service Unavailable",
+					Body:       io.NopCloser(strings.NewReader(`{"error":"temporary outage"}`)),
+					Request:    r,
+				}, nil
+			}
+			return testTransportOK.RoundTrip(r)
+		}),
+		Callback: testCallback{
+			func(m Message) { delivered <- m },
+			func(_ Message, e error) { failed <- e },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := client.Enqueue(Track{UserId: "A", Event: "RecoverAfterBudget"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := client.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	select {
+	case err := <-failed:
+		var apiErr APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 APIError on foreground cycle failure, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected foreground cycle failure callback")
+	}
+
+	select {
+	case <-delivered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background retry did not deliver batch after foreground SDK deadline expired")
+	}
+	if n := attempts.Load(); n != 2 {
+		t.Fatalf("expected 2 total attempts (foreground + background recovery), got %d", n)
+	}
+}

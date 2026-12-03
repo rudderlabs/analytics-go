@@ -1050,8 +1050,13 @@ func TestClientResponseBodyError(t *testing.T) {
 
 	if err := <-errchan; err == nil {
 		t.Error("failure callback not triggered for a 400 response")
-	} else if err != errorTest {
+	} else if !errors.Is(err, errorTest) {
 		t.Errorf("invalid error returned by erroring response body: %T: %s", err, err)
+	} else {
+		var apiErr APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+			t.Errorf("expected 400 APIError wrapping body error, got %T: %v", err, err)
+		}
 	}
 }
 
@@ -1235,5 +1240,168 @@ func TestClientFailureCallbackPlainTextAndEmptyBody(t *testing.T) {
 				t.Fatalf("got %+v, want status=%d text=%q reason=%q", apiErr, tc.statusCode, tc.wantText, tc.wantReason)
 			}
 		})
+	}
+}
+
+func TestClientTruncated401DoesNotRetryAndReturnsAPIError(t *testing.T) {
+	var attempts int
+	errchan := make(chan error, 1)
+	client, err := NewWithConfig(WRITE_KEY, Config{
+		DataPlaneUrl: DATA_PLANE_URL,
+		BatchSize:    1,
+		Logger:       testLogger{t.Logf, t.Logf},
+		Callback: testCallback{
+			nil,
+			func(_ Message, e error) { errchan <- e },
+		},
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			attempts++
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Status:     "401 Unauthorized",
+				Body:       io.NopCloser(readFunc(func([]byte) (int, error) { return 0, io.ErrUnexpectedEOF })),
+				Request:    r,
+			}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Enqueue(Track{UserId: "u1", Event: "Truncated401"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if attempts != 1 {
+		t.Fatalf("expected 1 attempt for truncated 401, got %d", attempts)
+	}
+	got := <-errchan
+	var apiErr APIError
+	if !errors.As(got, &apiErr) {
+		t.Fatalf("expected APIError, got %T: %v", got, got)
+	}
+	if apiErr.StatusCode != http.StatusUnauthorized || apiErr.StatusText != "Unauthorized" {
+		t.Fatalf("unexpected APIError: %+v", apiErr)
+	}
+	if !errors.Is(got, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected ErrUnexpectedEOF to be wrapped, got %v", got)
+	}
+}
+
+func TestClient451RespectsBatchDeadlineAndPreservesReason(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cluster-info" {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(500 * time.Millisecond):
+				_, _ = w.Write([]byte(`{"nodeCount":2}`))
+			}
+			return
+		}
+		w.WriteHeader(http.StatusUnavailableForLegalReasons)
+		_, _ = w.Write([]byte(`{"error":"routing table is stale"}`))
+	}))
+	defer server.Close()
+
+	errchan := make(chan error, 1)
+	client, err := NewWithConfig(WRITE_KEY, Config{
+		DataPlaneUrl:     server.URL,
+		Interval:         time.Hour,
+		maxRetryDuration: 80 * time.Millisecond,
+		Logger:           testLogger{t.Logf, t.Logf},
+		Callback: testCallback{
+			nil,
+			func(_ Message, e error) { errchan <- e },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := client.Enqueue(Track{UserId: "u1", Event: "ClusterRefresh"}); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	if err := client.Flush(flushCtx(t)); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("Flush exceeded batch deadline during 451 cluster-info refresh: %v", elapsed)
+	}
+
+	got := <-errchan
+	var apiErr APIError
+	if !errors.As(got, &apiErr) {
+		t.Fatalf("expected APIError, got %T: %v", got, got)
+	}
+	if apiErr.StatusCode != http.StatusUnavailableForLegalReasons || apiErr.Reason != "routing table is stale" {
+		t.Fatalf("expected preserved 451 server reason, got %+v", apiErr)
+	}
+}
+
+func TestClient451CloseNotifiesAllRemainingNodes(t *testing.T) {
+	var postCount int
+	second451 := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cluster-info" {
+			_, _ = w.Write([]byte(`{"nodeCount":2}`))
+			return
+		}
+		postCount++
+		if postCount == 2 {
+			select {
+			case second451 <- struct{}{}:
+			default:
+			}
+		}
+		w.WriteHeader(http.StatusUnavailableForLegalReasons)
+		_, _ = w.Write([]byte(`{"error":"stale nodes"}`))
+	}))
+	defer server.Close()
+
+	failures := make(chan error, 4)
+	client, err := NewWithConfig(WRITE_KEY, Config{
+		DataPlaneUrl:     server.URL,
+		Interval:         time.Hour,
+		BatchSize:        2,
+		maxRetryDuration: 20 * time.Second,
+		Logger:           testLogger{t.Logf, t.Logf},
+		Callback: testCallback{
+			nil,
+			func(_ Message, e error) { failures <- e },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pick two user IDs that hash to different buckets mod 2.
+	if err := client.Enqueue(Track{UserId: "user-node-a", AnonymousId: "1", Event: "E1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Enqueue(Track{UserId: "user-node-b", AnonymousId: "2", Event: "E2"}); err != nil {
+		t.Fatal(err)
+	}
+
+	<-second451
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	close(failures)
+	count := 0
+	for err := range failures {
+		var apiErr APIError
+		if !errors.As(err, &apiErr) || apiErr.Reason != "stale nodes" {
+			t.Fatalf("unexpected failure: %v", err)
+		}
+		count++
+	}
+	if count != 2 {
+		t.Fatalf("expected 2 failure callbacks across remaining nodes, got %d", count)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"hash/crc32"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -349,7 +350,7 @@ func (c *client) sendAsync(msgs []message, wg *sync.WaitGroup, ex *executor) {
 				c.errorf("panic - %s", err)
 			}
 		}()
-		c.send(msgs, 0)
+		c.send(msgs, 0, wg)
 	}) {
 		wg.Done()
 		inflight.Done()
@@ -395,13 +396,25 @@ func (c *client) getRevisedMsgs(nodePayload map[int][]message, startFrom int) []
 	return msgs
 }
 
-func (c *client) setNodeCount() {
+func (c *client) setNodeCount(ctx context.Context) {
 	const attempts = 10
 	for i := 0; i < attempts; i++ {
-		if i != 0 {
-			time.Sleep(200 * time.Millisecond)
+		if ctx.Err() != nil {
+			return
 		}
-		nodeCount, err := c.clusterNodeCount()
+		if i != 0 {
+			timer := time.NewTimer(200 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-c.quit:
+				timer.Stop()
+				return
+			}
+		}
+		nodeCount, err := c.clusterNodeCount(ctx)
 		if err != nil {
 			c.errorf("fetching clusterInfo attempt #%d failed: %v", i+1, err)
 			continue
@@ -415,9 +428,9 @@ func (c *client) setNodeCount() {
 	}
 }
 
-func (c *client) clusterNodeCount() (int, error) {
+func (c *client) clusterNodeCount(ctx context.Context) (int, error) {
 	url := c.Endpoint + "/cluster-info"
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return 0, fmt.Errorf("creating request - %w", err)
 	}
@@ -451,12 +464,27 @@ func (c *client) getMarshalled(msgs []message) ([]byte, error) {
 	return nodeBatch, err
 }
 
-// Send batch request.
-func (c *client) send(msgs []message, retryAttempt int) {
-	c.sendWithDeadline(msgs, retryAttempt, time.Now().Add(c.maxRetryDuration))
+func (c *client) isClosing() bool {
+	select {
+	case <-c.quit:
+		return true
+	default:
+		return false
+	}
 }
 
-func (c *client) sendWithDeadline(msgs []message, retryAttempt int, deadline time.Time) {
+func (c *client) notifyRemainingNodesFailure(nodePayload map[int][]message, keys []int, fromIdx int, err error) {
+	for j := fromIdx; j < len(keys); j++ {
+		c.notifyFailure(nodePayload[keys[j]], err)
+	}
+}
+
+// Send batch request.
+func (c *client) send(msgs []message, retryAttempt int, wg *sync.WaitGroup) {
+	c.sendWithDeadline(msgs, retryAttempt, time.Now().Add(c.maxRetryDuration), wg, true)
+}
+
+func (c *client) sendWithDeadline(msgs []message, retryAttempt int, deadline time.Time, wg *sync.WaitGroup, allowBackgroundContinuation bool) {
 	const attempts = 10
 
 	ts := c.now()
@@ -469,7 +497,14 @@ func (c *client) sendWithDeadline(msgs []message, retryAttempt int, deadline tim
 	}
 
 	nodePayload := c.getNodePayload(msgs)
-	for k, b := range nodePayload {
+	keys := make([]int, 0, len(nodePayload))
+	for k := range nodePayload {
+		keys = append(keys, k)
+	}
+	sort.Ints(keys)
+
+	for idx, k := range keys {
+		b := nodePayload[k]
 		for i := 0; i < attempts; i++ {
 			// Get Node Count from Client
 			totalNodes := int(c.totalNodes.Load())
@@ -486,7 +521,10 @@ func (c *client) sendWithDeadline(msgs []message, retryAttempt int, deadline tim
 			if err == nil {
 				c.notifySuccess(b)
 				break
-			} else if err.Error() == "451" {
+			}
+
+			var apiErr APIError
+			if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnavailableForLegalReasons {
 				/*In case we have a scaleup/scaledown in the kubernetes nodes, We would recieve a status code of 451 from the Proxy server
 				We would then reset the node count by making a call to configure-info end point, then regenerate the payload at a node level
 				for only those nodes where we failed in sending the data and then recursively call the send function with the updated payload.
@@ -498,13 +536,9 @@ func (c *client) sendWithDeadline(msgs []message, retryAttempt int, deadline tim
 				}
 				remaining := time.Until(deadline)
 				if remaining <= 0 || sleepTimeOut >= remaining {
-					c.errorf("%d messages dropped because retry budget expired after HTTP 451", len(b))
-					c.notifyFailure(b, APIError{
-						StatusCode: http.StatusUnavailableForLegalReasons,
-						StatusText: http.StatusText(http.StatusUnavailableForLegalReasons),
-						Reason:     "cluster node count changed; retry budget expired",
-					})
-					break
+					c.errorf("%d messages dropped because retry budget expired after HTTP 451: %s", len(b), err)
+					c.notifyRemainingNodesFailure(nodePayload, keys, idx, err)
+					return
 				}
 				if sleepTimeOut > 0 {
 					c.debugf("Retrying in %d seconds", int(sleepTimeOut.Seconds()))
@@ -514,18 +548,26 @@ func (c *client) sendWithDeadline(msgs []message, retryAttempt int, deadline tim
 					case <-c.quit:
 						timer.Stop()
 						c.errorf("%d messages dropped because they failed to be sent and the client was closed", len(b))
-						c.notifyFailure(b, APIError{
-							StatusCode: http.StatusUnavailableForLegalReasons,
-							StatusText: http.StatusText(http.StatusUnavailableForLegalReasons),
-							Reason:     "client closed during cluster-info refresh",
-						})
+						c.notifyRemainingNodesFailure(nodePayload, keys, idx, err)
 						return
 					}
 				}
-				c.setNodeCount()
+				refreshCtx, refreshCancel := context.WithDeadline(context.Background(), deadline)
+				c.setNodeCount(refreshCtx)
+				refreshCancel()
+				if time.Until(deadline) <= 0 {
+					c.errorf("%d messages dropped because retry budget expired during cluster-info refresh: %s", len(b), err)
+					c.notifyRemainingNodesFailure(nodePayload, keys, idx, err)
+					return
+				}
+				if c.isClosing() {
+					c.errorf("%d messages dropped because client was closed during cluster-info refresh", len(b))
+					c.notifyRemainingNodesFailure(nodePayload, keys, idx, err)
+					return
+				}
 				newMsgs := c.getRevisedMsgs(nodePayload, k)
 				retryAttempt += 1
-				c.sendWithDeadline(newMsgs, retryAttempt, deadline)
+				c.sendWithDeadline(newMsgs, retryAttempt, deadline, wg, allowBackgroundContinuation)
 				return
 			}
 
@@ -544,8 +586,11 @@ func (c *client) sendWithDeadline(msgs []message, retryAttempt int, deadline tim
 			delay := c.RetryAfter(i)
 			remaining := time.Until(deadline)
 			if remaining <= 0 || delay >= remaining {
-				c.errorf("%d messages dropped because retry budget expired after %d attempts: %s", len(b), i+1, err)
+				c.errorf("%d messages failed foreground retry cycle after %d attempts: %s", len(b), i+1, err)
 				c.notifyFailure(b, err)
+				if allowBackgroundContinuation && wg != nil && !c.isClosing() {
+					c.scheduleBackgroundRetry(b, k, i+1, attempts, delay, wg)
+				}
 				break
 			}
 
@@ -556,11 +601,58 @@ func (c *client) sendWithDeadline(msgs []message, retryAttempt int, deadline tim
 			case <-c.quit:
 				timer.Stop()
 				c.errorf("%d messages dropped because they failed to be sent and the client was closed", len(b))
-				c.notifyFailure(b, err)
+				c.notifyRemainingNodesFailure(nodePayload, keys, idx, err)
 				return
 			}
 		}
 	}
+}
+
+func (c *client) scheduleBackgroundRetry(b []message, nodeKey int, nextAttempt int, maxAttempts int, initialDelay time.Duration, wg *sync.WaitGroup) {
+	msgsCopy := append([]message(nil), b...)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				c.errorf("panic - %s", r)
+			}
+		}()
+		delay := initialDelay
+		for i := nextAttempt; i < maxAttempts; i++ {
+			if delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-c.quit:
+					timer.Stop()
+					return
+				}
+			} else if c.isClosing() {
+				return
+			}
+
+			totalNodes := int(c.totalNodes.Load())
+			targetNode := strconv.Itoa(nodeKey % totalNodes)
+			marshalB, err := c.getMarshalled(msgsCopy)
+			if err != nil {
+				c.errorf("marshalling messages - %s", err)
+				return
+			}
+			attemptCtx, cancel := context.WithTimeout(context.Background(), c.maxRetryDuration)
+			err = c.upload(attemptCtx, marshalB, targetNode)
+			cancel()
+			if err == nil {
+				c.notifySuccess(msgsCopy)
+				return
+			}
+			if !isRetryableError(err) {
+				c.errorf("%d messages dropped during background retry: %s", len(msgsCopy), err)
+				return
+			}
+			delay = c.RetryAfter(i)
+		}
+	}()
 }
 
 func isRetryableError(err error) bool {
@@ -642,16 +734,17 @@ func (c *client) report(res *http.Response) (err error) {
 		return
 	}
 
-	if res.StatusCode == 451 {
-		return errors.New(strconv.Itoa(res.StatusCode))
-	}
-
-	if body, err = io.ReadAll(res.Body); err != nil {
-		c.errorf("response %d %s - %s", res.StatusCode, res.Status, err)
-		return
-	}
-
 	statusText := resolveStatusText(res.StatusCode, res.Status)
+	if body, err = io.ReadAll(res.Body); err != nil {
+		c.errorf("response %d %s - %s", res.StatusCode, statusText, err)
+		return APIError{
+			StatusCode: res.StatusCode,
+			StatusText: statusText,
+			Reason:     err.Error(),
+			ReadErr:    err,
+		}
+	}
+
 	reason := extractServerReason(body)
 	c.logf("response %d %s – %s", res.StatusCode, statusText, string(body))
 	return APIError{

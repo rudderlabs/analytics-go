@@ -18,6 +18,14 @@ type APIError struct {
 
 	// Reason is the error message extracted from the server response body.
 	Reason string
+
+	// ReadErr is set if reading the HTTP error response body failed after the
+	// status line was received.
+	ReadErr error
+}
+
+func (e APIError) Unwrap() error {
+	return e.ReadErr
 }
 
 func (e APIError) Error() string {
