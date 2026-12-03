@@ -338,10 +338,12 @@ func (c *client) sendAsync(msgs []message, wg *sync.WaitGroup, ex *executor) {
 	wg.Add(1)
 	inflight := c.inflight
 	inflight.Add(1)
+	var flushOnce sync.Once
+	releaseFlush := func() { flushOnce.Do(inflight.Done) }
 
 	if !ex.do(func() {
 		defer wg.Done()
-		defer inflight.Done()
+		defer releaseFlush()
 		defer func() {
 			// In case a bug is introduced in the send function that triggers
 			// a panic, we don't want this to ever crash the application so we
@@ -350,10 +352,10 @@ func (c *client) sendAsync(msgs []message, wg *sync.WaitGroup, ex *executor) {
 				c.errorf("panic - %s", err)
 			}
 		}()
-		c.send(msgs, 0, wg)
+		c.send(msgs, 0, releaseFlush)
 	}) {
 		wg.Done()
-		inflight.Done()
+		releaseFlush()
 		c.errorf("sending messages failed - %s", ErrTooManyRequests)
 		c.notifyFailure(msgs, ErrTooManyRequests)
 	}
@@ -479,12 +481,28 @@ func (c *client) notifyRemainingNodesFailure(nodePayload map[int][]message, keys
 	}
 }
 
-// Send batch request.
-func (c *client) send(msgs []message, retryAttempt int, wg *sync.WaitGroup) {
-	c.sendWithDeadline(msgs, retryAttempt, time.Now().Add(c.maxRetryDuration), wg, true)
+func (c *client) backgroundAttemptContext(deadline time.Time) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	stop := make(chan struct{})
+	go func() {
+		select {
+		case <-c.quit:
+			cancel()
+		case <-stop:
+		}
+	}()
+	return ctx, func() {
+		close(stop)
+		cancel()
+	}
 }
 
-func (c *client) sendWithDeadline(msgs []message, retryAttempt int, deadline time.Time, wg *sync.WaitGroup, allowBackgroundContinuation bool) {
+// Send batch request.
+func (c *client) send(msgs []message, retryAttempt int, releaseFlush func()) {
+	c.sendWithDeadline(msgs, retryAttempt, time.Now().Add(c.maxRetryDuration), releaseFlush, false)
+}
+
+func (c *client) sendWithDeadline(msgs []message, retryAttempt int, deadline time.Time, releaseFlush func(), inBackground bool) {
 	const attempts = 10
 
 	ts := c.now()
@@ -506,6 +524,9 @@ func (c *client) sendWithDeadline(msgs []message, retryAttempt int, deadline tim
 	for idx, k := range keys {
 		b := nodePayload[k]
 		for i := 0; i < attempts; i++ {
+			if inBackground && c.isClosing() {
+				return
+			}
 			// Get Node Count from Client
 			totalNodes := int(c.totalNodes.Load())
 			targetNode := strconv.Itoa(k % totalNodes)
@@ -515,7 +536,14 @@ func (c *client) sendWithDeadline(msgs []message, retryAttempt int, deadline tim
 				c.notifyFailure(b, err)
 				break
 			}
-			attemptCtx, cancel := context.WithDeadline(context.Background(), deadline)
+
+			var attemptCtx context.Context
+			var cancel context.CancelFunc
+			if inBackground {
+				attemptCtx, cancel = c.backgroundAttemptContext(time.Now().Add(c.maxRetryDuration))
+			} else {
+				attemptCtx, cancel = context.WithDeadline(context.Background(), deadline)
+			}
 			err = c.upload(attemptCtx, marshalB, targetNode)
 			cancel()
 			if err == nil {
@@ -534,11 +562,19 @@ func (c *client) sendWithDeadline(msgs []message, retryAttempt int, deadline tim
 				if sleepTimeOut > maxSleepTime {
 					sleepTimeOut = maxSleepTime
 				}
-				remaining := time.Until(deadline)
-				if remaining <= 0 || sleepTimeOut >= remaining {
-					c.errorf("%d messages dropped because retry budget expired after HTTP 451: %s", len(b), err)
-					c.notifyRemainingNodesFailure(nodePayload, keys, idx, err)
-					return
+				if !inBackground {
+					remaining := time.Until(deadline)
+					if remaining <= 0 || sleepTimeOut >= remaining {
+						c.errorf("%d messages failed foreground retry cycle after HTTP 451: %s", len(b), err)
+						c.notifyRemainingNodesFailure(nodePayload, keys, idx, err)
+						if releaseFlush != nil {
+							releaseFlush()
+						}
+						if c.isClosing() {
+							return
+						}
+						inBackground = true
+					}
 				}
 				if sleepTimeOut > 0 {
 					c.debugf("Retrying in %d seconds", int(sleepTimeOut.Seconds()))
@@ -548,26 +584,38 @@ func (c *client) sendWithDeadline(msgs []message, retryAttempt int, deadline tim
 					case <-c.quit:
 						timer.Stop()
 						c.errorf("%d messages dropped because they failed to be sent and the client was closed", len(b))
-						c.notifyRemainingNodesFailure(nodePayload, keys, idx, err)
+						if !inBackground {
+							c.notifyRemainingNodesFailure(nodePayload, keys, idx, err)
+						}
 						return
 					}
 				}
-				refreshCtx, refreshCancel := context.WithDeadline(context.Background(), deadline)
+				var refreshCtx context.Context
+				var refreshCancel context.CancelFunc
+				if inBackground {
+					refreshCtx, refreshCancel = c.backgroundAttemptContext(time.Now().Add(c.maxRetryDuration))
+				} else {
+					refreshCtx, refreshCancel = context.WithDeadline(context.Background(), deadline)
+				}
 				c.setNodeCount(refreshCtx)
 				refreshCancel()
-				if time.Until(deadline) <= 0 {
-					c.errorf("%d messages dropped because retry budget expired during cluster-info refresh: %s", len(b), err)
-					c.notifyRemainingNodesFailure(nodePayload, keys, idx, err)
+				if inBackground && c.isClosing() {
 					return
 				}
-				if c.isClosing() {
-					c.errorf("%d messages dropped because client was closed during cluster-info refresh", len(b))
+				if !inBackground && time.Until(deadline) <= 0 {
+					c.errorf("%d messages failed foreground retry cycle during cluster-info refresh: %s", len(b), err)
 					c.notifyRemainingNodesFailure(nodePayload, keys, idx, err)
-					return
+					if releaseFlush != nil {
+						releaseFlush()
+					}
+					if c.isClosing() {
+						return
+					}
+					inBackground = true
 				}
 				newMsgs := c.getRevisedMsgs(nodePayload, k)
 				retryAttempt += 1
-				c.sendWithDeadline(newMsgs, retryAttempt, deadline, wg, allowBackgroundContinuation)
+				c.sendWithDeadline(newMsgs, retryAttempt, deadline, releaseFlush, inBackground)
 				return
 			}
 
@@ -584,14 +632,19 @@ func (c *client) sendWithDeadline(msgs []message, retryAttempt int, deadline tim
 			}
 
 			delay := c.RetryAfter(i)
-			remaining := time.Until(deadline)
-			if remaining <= 0 || delay >= remaining {
-				c.errorf("%d messages failed foreground retry cycle after %d attempts: %s", len(b), i+1, err)
-				c.notifyFailure(b, err)
-				if allowBackgroundContinuation && wg != nil && !c.isClosing() {
-					c.scheduleBackgroundRetry(b, k, i+1, attempts, delay, wg)
+			if !inBackground {
+				remaining := time.Until(deadline)
+				if remaining <= 0 || delay >= remaining {
+					c.errorf("%d messages failed foreground retry cycle after %d attempts: %s", len(b), i+1, err)
+					c.notifyFailure(b, err)
+					if releaseFlush != nil {
+						releaseFlush()
+					}
+					if c.isClosing() {
+						break
+					}
+					inBackground = true
 				}
-				break
 			}
 
 			// Wait for either a retry timeout or the client to be closed.
@@ -601,58 +654,13 @@ func (c *client) sendWithDeadline(msgs []message, retryAttempt int, deadline tim
 			case <-c.quit:
 				timer.Stop()
 				c.errorf("%d messages dropped because they failed to be sent and the client was closed", len(b))
-				c.notifyRemainingNodesFailure(nodePayload, keys, idx, err)
+				if !inBackground {
+					c.notifyRemainingNodesFailure(nodePayload, keys, idx, err)
+				}
 				return
 			}
 		}
 	}
-}
-
-func (c *client) scheduleBackgroundRetry(b []message, nodeKey int, nextAttempt int, maxAttempts int, initialDelay time.Duration, wg *sync.WaitGroup) {
-	msgsCopy := append([]message(nil), b...)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		defer func() {
-			if r := recover(); r != nil {
-				c.errorf("panic - %s", r)
-			}
-		}()
-		delay := initialDelay
-		for i := nextAttempt; i < maxAttempts; i++ {
-			if delay > 0 {
-				timer := time.NewTimer(delay)
-				select {
-				case <-timer.C:
-				case <-c.quit:
-					timer.Stop()
-					return
-				}
-			} else if c.isClosing() {
-				return
-			}
-
-			totalNodes := int(c.totalNodes.Load())
-			targetNode := strconv.Itoa(nodeKey % totalNodes)
-			marshalB, err := c.getMarshalled(msgsCopy)
-			if err != nil {
-				c.errorf("marshalling messages - %s", err)
-				return
-			}
-			attemptCtx, cancel := context.WithTimeout(context.Background(), c.maxRetryDuration)
-			err = c.upload(attemptCtx, marshalB, targetNode)
-			cancel()
-			if err == nil {
-				c.notifySuccess(msgsCopy)
-				return
-			}
-			if !isRetryableError(err) {
-				c.errorf("%d messages dropped during background retry: %s", len(msgsCopy), err)
-				return
-			}
-			delay = c.RetryAfter(i)
-		}
-	}()
 }
 
 func isRetryableError(err error) bool {
