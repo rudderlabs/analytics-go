@@ -3,7 +3,40 @@ package analytics
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 )
+
+// APIError is returned to Callback.Failure when the RudderStack HTTP API
+// responds with a non-2xx status code.
+type APIError struct {
+	// StatusCode is the numeric HTTP status code returned by the server.
+	StatusCode int
+
+	// StatusText is the HTTP status text (for example, "Unauthorized").
+	StatusText string
+
+	// Reason is the error message extracted from the server response body.
+	Reason string
+}
+
+func (e APIError) Error() string {
+	statusText := strings.TrimSpace(e.StatusText)
+	if statusText == "" {
+		statusText = http.StatusText(e.StatusCode)
+	}
+	reason := strings.TrimSpace(e.Reason)
+	if statusText != "" && reason != "" {
+		return fmt.Sprintf("HTTP %d %s: %s", e.StatusCode, statusText, reason)
+	}
+	if statusText != "" {
+		return fmt.Sprintf("HTTP %d %s", e.StatusCode, statusText)
+	}
+	if reason != "" {
+		return fmt.Sprintf("HTTP %d: %s", e.StatusCode, reason)
+	}
+	return fmt.Sprintf("HTTP %d", e.StatusCode)
+}
 
 // Returned by the `NewWithConfig` function when the one of the configuration
 // fields was set to an impossible value (like a negative duration).

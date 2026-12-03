@@ -1087,3 +1087,153 @@ func TestClientMaxConcurrentRequests(t *testing.T) {
 		t.Errorf("invalid error returned by erroring response body: %T: %s", err, err)
 	}
 }
+
+func TestClientFailureCallbackReportsAPIErrorDetails(t *testing.T) {
+	var attempts int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"Invalid Write Key"}`))
+	}))
+	defer server.Close()
+
+	errchan := make(chan error, 1)
+	client, err := NewWithConfig(WRITE_KEY, Config{
+		DataPlaneUrl: server.URL,
+		BatchSize:    1,
+		Logger:       testLogger{t.Logf, t.Logf},
+		Callback: testCallback{
+			nil,
+			func(_ Message, e error) { errchan <- e },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Enqueue(Track{UserId: "u1", Event: "AuthTest"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if attempts != 1 {
+		t.Fatalf("expected 1 attempt for terminal 401, got %d", attempts)
+	}
+	got := <-errchan
+	var apiErr APIError
+	if !errors.As(got, &apiErr) {
+		t.Fatalf("expected APIError, got %T: %v", got, got)
+	}
+	if apiErr.StatusCode != http.StatusUnauthorized ||
+		apiErr.StatusText != "Unauthorized" ||
+		apiErr.Reason != "Invalid Write Key" {
+		t.Fatalf("unexpected APIError: %+v", apiErr)
+	}
+	if !strings.Contains(apiErr.Error(), "401") ||
+		!strings.Contains(apiErr.Error(), "Unauthorized") ||
+		!strings.Contains(apiErr.Error(), "Invalid Write Key") {
+		t.Fatalf("APIError string missing details: %q", apiErr.Error())
+	}
+}
+
+func TestClientFailureCallbackReports5xxAfterRetries(t *testing.T) {
+	var attempts int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"upstream overloaded"}}`))
+	}))
+	defer server.Close()
+
+	errchan := make(chan error, 1)
+	client, err := NewWithConfig(WRITE_KEY, Config{
+		DataPlaneUrl: server.URL,
+		BatchSize:    1,
+		RetryAfter:   func(int) time.Duration { return time.Millisecond },
+		Logger:       testLogger{t.Logf, t.Logf},
+		Callback: testCallback{
+			nil,
+			func(_ Message, e error) { errchan <- e },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Enqueue(Track{UserId: "u1", Event: "ServerErr"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Flush(flushCtx(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if attempts != 10 {
+		t.Fatalf("expected 10 retry attempts for 503, got %d", attempts)
+	}
+	got := <-errchan
+	var apiErr APIError
+	if !errors.As(got, &apiErr) {
+		t.Fatalf("expected APIError, got %T: %v", got, got)
+	}
+	if apiErr.StatusCode != http.StatusServiceUnavailable ||
+		apiErr.StatusText != "Service Unavailable" ||
+		apiErr.Reason != "upstream overloaded" {
+		t.Fatalf("unexpected APIError: %+v", apiErr)
+	}
+}
+
+func TestClientFailureCallbackPlainTextAndEmptyBody(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+		body       string
+		wantText   string
+		wantReason string
+	}{
+		{"plain text 405", http.StatusMethodNotAllowed, "method not allowed here", "Method Not Allowed", "method not allowed here"},
+		{"empty body 403", http.StatusForbidden, "", "Forbidden", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			errchan := make(chan error, 1)
+			client, err := NewWithConfig(WRITE_KEY, Config{
+				DataPlaneUrl: DATA_PLANE_URL,
+				BatchSize:    1,
+				Logger:       testLogger{t.Logf, t.Logf},
+				Callback: testCallback{
+					nil,
+					func(_ Message, e error) { errchan <- e },
+				},
+				Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: tc.statusCode,
+						Status:     "",
+						Body:       io.NopCloser(strings.NewReader(tc.body)),
+						Request:    r,
+					}, nil
+				}),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Enqueue(Track{UserId: "u1", Event: "Plain"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Close(); err != nil {
+				t.Fatal(err)
+			}
+			got := <-errchan
+			var apiErr APIError
+			if !errors.As(got, &apiErr) {
+				t.Fatalf("expected APIError, got %T: %v", got, got)
+			}
+			if apiErr.StatusCode != tc.statusCode || apiErr.StatusText != tc.wantText || apiErr.Reason != tc.wantReason {
+				t.Fatalf("got %+v, want status=%d text=%q reason=%q", apiErr, tc.statusCode, tc.wantText, tc.wantReason)
+			}
+		})
+	}
+}

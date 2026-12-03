@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -379,5 +382,102 @@ func TestFlushReturnsErrClosedWhenClosedWhileWaiting(t *testing.T) {
 	}
 	if n := sent.Load(); n != 1 {
 		t.Fatalf("sent %d messages after Close, want 1", n)
+	}
+}
+
+func TestFlushRespectsBoundedRetryBudgetOnSlowServer(t *testing.T) {
+	failed := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewWithConfig(WRITE_KEY, Config{
+		DataPlaneUrl:     server.URL,
+		Interval:         time.Hour,
+		maxRetryDuration: 150 * time.Millisecond,
+		Logger:           testLogger{t.Logf, t.Logf},
+		Callback: testCallback{
+			nil,
+			func(_ Message, e error) { failed <- e },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := client.Enqueue(Track{UserId: "A", Event: "Slow"}); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	if err := client.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed > time.Second {
+		t.Fatalf("Flush exceeded retry budget: took %v", elapsed)
+	}
+
+	select {
+	case err := <-failed:
+		if err == nil {
+			t.Fatal("expected non-nil failure error")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected failure callback after retry budget expired")
+	}
+}
+
+func TestFlushEarlyReturnContinuesBackgroundDelivery(t *testing.T) {
+	var attempts atomic.Int64
+	delivered := make(chan Message, 1)
+	releaseSecond := make(chan struct{})
+	firstDone := make(chan struct{})
+
+	client, f := newFlushClient(t, Config{
+		RetryAfter: func(int) time.Duration { return 20 * time.Millisecond },
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			n := attempts.Add(1)
+			if n == 1 {
+				close(firstDone)
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Status:     "503 Service Unavailable",
+					Body:       io.NopCloser(strings.NewReader(`{"error":"temporary"}`)),
+					Request:    r,
+				}, nil
+			}
+			<-releaseSecond
+			return testTransportOK.RoundTrip(r)
+		}),
+		Callback: testCallback{
+			func(m Message) { delivered <- m },
+			func(_ Message, err error) { t.Errorf("unexpected failure: %v", err) },
+		},
+	})
+	defer client.Close()
+
+	if err := client.Enqueue(Track{UserId: "A", Event: "Recover"}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := f.Flush(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Flush: got %v, want DeadlineExceeded", err)
+	}
+
+	<-firstDone
+	close(releaseSecond)
+
+	select {
+	case <-delivered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background retry did not deliver event after Flush returned early")
 	}
 }

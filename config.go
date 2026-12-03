@@ -86,6 +86,12 @@ type Config struct {
 	// mock the current time.
 	maxConcurrentRequests int
 
+	// Maximum wall-clock duration for a single batch's retry cycle, including
+	// HTTP request execution and backoff delays. Defaults to
+	// defaultMaxRetryDuration (45s). Unexported so unit tests can use shorter
+	// durations.
+	maxRetryDuration time.Duration
+
 	//This variable will disable checking for the cluster-info end point and
 	//split the payload at node level for multi node setup
 	NoProxySupport bool
@@ -125,6 +131,8 @@ const DefaultInterval = 5 * time.Second
 // This constant sets the default batch size used by client instances if none
 // was explicitly set.
 const DefaultBatchSize = 250
+
+const defaultMaxRetryDuration = 45 * time.Second
 
 func validateEndpoint(raw, field string) error {
 	trimmed := strings.TrimSpace(raw)
@@ -266,7 +274,11 @@ func makeConfig(c Config) Config {
 	}
 
 	if c.RetryAfter == nil {
-		c.RetryAfter = backo.NewBacko(time.Millisecond*100, 2, 1, time.Second*30).Duration
+		c.RetryAfter = backo.NewBacko(time.Millisecond*100, 2, 1, time.Second*10).Duration
+	}
+
+	if c.maxRetryDuration <= 0 {
+		c.maxRetryDuration = defaultMaxRetryDuration
 	}
 
 	if c.uid == nil {

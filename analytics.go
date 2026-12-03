@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,11 +23,8 @@ import (
 const Version = "4.5.2" // x-release-please-version
 
 // This interface is the main API exposed by the analytics package.
-// Values that satsify this interface are returned by the client constructors
+// Values that satisfy this interface are returned by the client constructors
 // provided by the package and provide a way to send messages via the HTTP API.
-//
-// They also implement `Flush(context.Context) error`, reachable through a type
-// assertion, to send queued messages without closing the client.
 type Client interface {
 	io.Closer
 
@@ -41,10 +39,15 @@ type Client interface {
 	//	...
 	//	client.Close()
 	//
-	// The method returns an error if the message queue not be queued, which
+	// The method returns an error if the message could not be queued, which
 	// happens if the client was already closed at the time the method was
 	// called or if the message was malformed.
 	Enqueue(Message) error
+
+	// Flush sends queued messages without closing the client. It blocks until
+	// those sends finish, successfully or after their retry cycle, or until
+	// ctx is done.
+	Flush(context.Context) error
 }
 
 type client struct {
@@ -450,6 +453,10 @@ func (c *client) getMarshalled(msgs []message) ([]byte, error) {
 
 // Send batch request.
 func (c *client) send(msgs []message, retryAttempt int) {
+	c.sendWithDeadline(msgs, retryAttempt, time.Now().Add(c.maxRetryDuration))
+}
+
+func (c *client) sendWithDeadline(msgs []message, retryAttempt int, deadline time.Time) {
 	const attempts = 10
 
 	ts := c.now()
@@ -463,7 +470,7 @@ func (c *client) send(msgs []message, retryAttempt int) {
 
 	nodePayload := c.getNodePayload(msgs)
 	for k, b := range nodePayload {
-		for i := 0; i != attempts; i++ {
+		for i := 0; i < attempts; i++ {
 			// Get Node Count from Client
 			totalNodes := int(c.totalNodes.Load())
 			targetNode := strconv.Itoa(k % totalNodes)
@@ -473,7 +480,9 @@ func (c *client) send(msgs []message, retryAttempt int) {
 				c.notifyFailure(b, err)
 				break
 			}
-			err = c.upload(marshalB, targetNode) // change the names of errors?
+			attemptCtx, cancel := context.WithDeadline(context.Background(), deadline)
+			err = c.upload(attemptCtx, marshalB, targetNode)
+			cancel()
 			if err == nil {
 				c.notifySuccess(b)
 				break
@@ -487,24 +496,65 @@ func (c *client) send(msgs []message, retryAttempt int) {
 				if sleepTimeOut > maxSleepTime {
 					sleepTimeOut = maxSleepTime
 				}
+				remaining := time.Until(deadline)
+				if remaining <= 0 || sleepTimeOut >= remaining {
+					c.errorf("%d messages dropped because retry budget expired after HTTP 451", len(b))
+					c.notifyFailure(b, APIError{
+						StatusCode: http.StatusUnavailableForLegalReasons,
+						StatusText: http.StatusText(http.StatusUnavailableForLegalReasons),
+						Reason:     "cluster node count changed; retry budget expired",
+					})
+					break
+				}
 				if sleepTimeOut > 0 {
 					c.debugf("Retrying in %d seconds", int(sleepTimeOut.Seconds()))
-					time.Sleep(sleepTimeOut)
+					timer := time.NewTimer(sleepTimeOut)
+					select {
+					case <-timer.C:
+					case <-c.quit:
+						timer.Stop()
+						c.errorf("%d messages dropped because they failed to be sent and the client was closed", len(b))
+						c.notifyFailure(b, APIError{
+							StatusCode: http.StatusUnavailableForLegalReasons,
+							StatusText: http.StatusText(http.StatusUnavailableForLegalReasons),
+							Reason:     "client closed during cluster-info refresh",
+						})
+						return
+					}
 				}
 				c.setNodeCount()
 				newMsgs := c.getRevisedMsgs(nodePayload, k)
 				retryAttempt += 1
-				c.send(newMsgs, retryAttempt)
+				c.sendWithDeadline(newMsgs, retryAttempt, deadline)
 				return
 			}
+
+			if !isRetryableError(err) {
+				c.errorf("%d messages dropped due to non-retryable error: %s", len(b), err)
+				c.notifyFailure(b, err)
+				break
+			}
+
 			if i == attempts-1 {
 				c.errorf("%d messages dropped because they failed to be sent after %d attempts", len(b), attempts)
 				c.notifyFailure(b, err)
+				break
 			}
+
+			delay := c.RetryAfter(i)
+			remaining := time.Until(deadline)
+			if remaining <= 0 || delay >= remaining {
+				c.errorf("%d messages dropped because retry budget expired after %d attempts: %s", len(b), i+1, err)
+				c.notifyFailure(b, err)
+				break
+			}
+
 			// Wait for either a retry timeout or the client to be closed.
+			timer := time.NewTimer(delay)
 			select {
-			case <-time.After(c.RetryAfter(i)):
+			case <-timer.C:
 			case <-c.quit:
+				timer.Stop()
 				c.errorf("%d messages dropped because they failed to be sent and the client was closed", len(b))
 				c.notifyFailure(b, err)
 				return
@@ -513,8 +563,18 @@ func (c *client) send(msgs []message, retryAttempt int) {
 	}
 }
 
+func isRetryableError(err error) bool {
+	var apiErr APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusTooManyRequests ||
+			apiErr.StatusCode == http.StatusRequestTimeout ||
+			(apiErr.StatusCode >= 500 && apiErr.StatusCode < 600)
+	}
+	return true
+}
+
 // Upload serialized batch message.
-func (c *client) upload(b []byte, targetNode string) error {
+func (c *client) upload(ctx context.Context, b []byte, targetNode string) error {
 	url := c.Endpoint + "/v1/batch"
 	var (
 		req      *http.Request
@@ -541,10 +601,12 @@ func (c *client) upload(b []byte, targetNode string) error {
 			c.errorf("gzip payload - %s", err)
 			return err
 		}
-		req, reqError = http.NewRequest("POST", url, payload)
-		req.Header.Add("Content-Encoding", "gzip")
+		req, reqError = http.NewRequestWithContext(ctx, "POST", url, payload)
+		if reqError == nil {
+			req.Header.Add("Content-Encoding", "gzip")
+		}
 	} else {
-		req, reqError = http.NewRequest("POST", url, bytes.NewReader(b))
+		req, reqError = http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(b))
 	}
 
 	if reqError != nil {
@@ -589,8 +651,54 @@ func (c *client) report(res *http.Response) (err error) {
 		return
 	}
 
-	c.logf("response %d %s – %s", res.StatusCode, res.Status, string(body))
-	return fmt.Errorf("%d %s", res.StatusCode, res.Status)
+	statusText := resolveStatusText(res.StatusCode, res.Status)
+	reason := extractServerReason(body)
+	c.logf("response %d %s – %s", res.StatusCode, statusText, string(body))
+	return APIError{
+		StatusCode: res.StatusCode,
+		StatusText: statusText,
+		Reason:     reason,
+	}
+}
+
+func resolveStatusText(statusCode int, rawStatus string) string {
+	statusText := strings.TrimSpace(rawStatus)
+	prefix := strconv.Itoa(statusCode)
+	if strings.HasPrefix(statusText, prefix) {
+		statusText = strings.TrimSpace(strings.TrimPrefix(statusText, prefix))
+	}
+	if statusText != "" {
+		return statusText
+	}
+	return http.StatusText(statusCode)
+}
+
+func extractServerReason(body []byte) string {
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" {
+		return ""
+	}
+	var parsed map[string]interface{}
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+		for _, key := range []string{"error", "message", "detail", "reason"} {
+			val, ok := parsed[key]
+			if !ok || val == nil {
+				continue
+			}
+			if str, ok := val.(string); ok {
+				if s := strings.TrimSpace(str); s != "" {
+					return s
+				}
+			} else if nested, ok := val.(map[string]interface{}); ok {
+				if msg, ok := nested["message"].(string); ok {
+					if s := strings.TrimSpace(msg); s != "" {
+						return s
+					}
+				}
+			}
+		}
+	}
+	return trimmed
 }
 
 // Batch loop.
