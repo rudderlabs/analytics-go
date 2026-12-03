@@ -31,7 +31,7 @@ The RudderStack Go SDK lets you send customer event data from your Go applicatio
 
 ## Releases and validation
 
-Release Please creates the GitHub release and its `v4.x.y` tag after a release PR is merged. For this Go module (`github.com/rudderlabs/analytics-go/v4`), tagging publishes the module; there is no separate npm-style upload. The Go module proxy may take time to serve that exact version after tagging.
+Release Please creates the GitHub release and its `v5.x.y` tag after a release PR is merged. For this Go module (`github.com/rudderlabs/analytics-go/v5`), tagging publishes the module; there is no separate npm-style upload. The Go module proxy may take time to serve that exact version after tagging.
 
 The `Server SDK E2E` workflow validates source candidates on trusted PRs and master pushes. PRs run the reliability suite. `Published Go SDK E2E` runs the full suite after a release and installs the exact version from the public Go module proxy. Because Go publication starts with tagging, this is post-publication acceptance, not a pre-tag gate. See [release acceptance and validation-only retry](.github/RELEASE_E2E.md).
 
@@ -39,19 +39,14 @@ The `Server SDK E2E` workflow validates source candidates on trusted PRs and mas
 
 - Sign up for a [RudderStack account for self-hosting](https://app.rudderstack.com/signup?type=opensource).
 - Set up a Go source in the dashboard.
-- Copy the write key and the data plane URL. For more information, refer to the [Go SDK documentation](https://www.rudderstack.com/docs/sources/event-streams/sdks/rudderstack-go-sdk/#sdk-setup-requirements).
+- Copy the write key and the data plane URL. Both are required in v5. If you are upgrading from v4, see [MIGRATION.md](MIGRATION.md). For more information, refer to the [Go SDK documentation](https://www.rudderstack.com/docs/sources/event-streams/sdks/rudderstack-go-sdk/#sdk-setup-requirements).
 
 ## Installation
 
-You can install the Go SDK via the `go get` command.
+You can install the Go SDK via the `go get` command:
 
-| It is highly recommended to use a tool like Godep to avoid any issues related to the breaking API changes introduced between the major versions of the library. |
-| :-----|
-
-To install the SDK in the `GOPATH`, run the following:
-
-```go
-go get github.com/rudderlabs/analytics-go
+```bash
+go get github.com/rudderlabs/analytics-go/v5
 ```
 
 ## Using the SDK
@@ -60,15 +55,17 @@ go get github.com/rudderlabs/analytics-go
 package main
 
 import (
-    "github.com/rudderlabs/analytics-go/v4"
+    "log"
+
+    "github.com/rudderlabs/analytics-go/v5"
 )
 
 func main() {
-    // Instantiates a client to use send messages to the RudderStack API.
-    
-    // Use your write key in the below placeholder:
-    
-    client := analytics.New(<WRITE_KEY>, <DATA_PLANE_URL>)
+    // Instantiates a client to send messages to the RudderStack API.
+    client, err := analytics.New("<WRITE_KEY>", "<DATA_PLANE_URL>")
+    if err != nil {
+        log.Fatal(err)
+    }
 
     // Enqueues a track event that will be sent asynchronously.
     client.Enqueue(analytics.Track{
@@ -87,48 +84,47 @@ Alternatively, you can run the following snippet:
 package main
 
 import (
-    "github.com/rudderlabs/analytics-go/v4"
+    "log"
+    "time"
+
+    "github.com/rudderlabs/analytics-go/v5"
 )
 
 func main() {
-    // Instantiates a client to use send messages to the RudderStack API.
-    
-    // User your write key in the below placeholder:
-    
-    client, _ := analytics.NewWithConfig(WRITE_KEY,
-		analytics.Config{
-			DataPlaneUrl: DATA_PLANE_URL,
-			Interval:     30 * time.Second,
-			BatchSize:    100,
-			Verbose:      true,
-			DisableGzip:  false  // Enables Gzip compression - set true to disable Gzip.
-		})
+    // Instantiates a client to send messages to the RudderStack API.
+    client, err := analytics.NewWithConfig("<WRITE_KEY>",
+        analytics.Config{
+            DataPlaneUrl: "<DATA_PLANE_URL>",
+            Interval:     30 * time.Second,
+            BatchSize:    100,
+            Verbose:      true,
+            DisableGzip:  false, // Enables Gzip compression - set true to disable Gzip.
+        })
+    if err != nil {
+        log.Fatal(err)
+    }
 
     // Enqueues a track event that will be sent asynchronously.
-    
     client.Enqueue(analytics.Track{
         UserId: "test-user",
         Event:  "test-snippet",
     })
 
     // Flushes any queued messages and closes the client.
-    
     client.Close()
 }
 ```
 
 ## Flushing without closing
 
-In serverless or short-lived processes, call `Flush` to send queued messages and keep the client open. It blocks until messages enqueued before the call are sent (or fail after retries), or until the context is done:
+In serverless or short-lived processes, call `Flush` to send queued messages and keep the client open. It blocks until messages enqueued before the call are sent (or fail after their bounded retry cycle), or until the context is done:
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 defer cancel()
 
-if f, ok := client.(interface{ Flush(context.Context) error }); ok {
-    if err := f.Flush(ctx); err != nil {
-        // ctx.Err() on timeout, analytics.ErrClosed after Close.
-    }
+if err := client.Flush(ctx); err != nil {
+    // ctx.Err() on timeout, analytics.ErrClosed after Close.
 }
 ```
 

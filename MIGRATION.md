@@ -1,0 +1,91 @@
+# Migrating from v4 to v5
+
+RudderStack Go SDK `v5` bumps the Go module path to `github.com/rudderlabs/analytics-go/v5`, requires an explicit `DataPlaneUrl`, reports structured HTTP errors through `Callback.Failure`, exposes `Flush(context.Context) error` directly on `analytics.Client`, and bounds each batch retry cycle under one minute.
+
+## 1. Update module import path
+
+Install v5 and update all imports from `/v4` to `/v5`:
+
+```bash
+go get github.com/rudderlabs/analytics-go/v5
+```
+
+```go
+import "github.com/rudderlabs/analytics-go/v5"
+```
+
+## 2. Provide a valid `DataPlaneUrl` and handle errors from `New`
+
+In v4, `DefaultEndpoint` (`https://hosted.rudderlabs.com`) was used when `DataPlaneUrl` (and deprecated `Endpoint`) were empty, and `analytics.New(writeKey, dataPlaneUrl)` discarded configuration errors.
+
+In v5:
+
+- `DefaultEndpoint` is removed.
+- `Config.DataPlaneUrl` (or deprecated `Config.Endpoint`) is required and must be a valid `http://` or `https://` URL with a host. Missing, blank, or invalid URLs return a `ConfigError` at setup time.
+- `analytics.New(writeKey, dataPlaneUrl)` now returns `(analytics.Client, error)`.
+
+### Before (v4)
+
+```go
+import "github.com/rudderlabs/analytics-go/v4"
+
+client := analytics.New(writeKey, dataPlaneUrl)
+defer client.Close()
+```
+
+### After (v5)
+
+```go
+import (
+	"log"
+
+	"github.com/rudderlabs/analytics-go/v5"
+)
+
+client, err := analytics.New(writeKey, dataPlaneUrl)
+if err != nil {
+	log.Fatal(err)
+}
+defer client.Close()
+```
+
+With custom configuration:
+
+```go
+client, err := analytics.NewWithConfig(writeKey, analytics.Config{
+	DataPlaneUrl: "https://your-dataplane-url.example",
+	Interval:     30 * time.Second,
+	BatchSize:    100,
+})
+if err != nil {
+	log.Fatal(err)
+}
+defer client.Close()
+```
+
+## 3. Failed send reporting (`Callback.Failure` and `APIError`)
+
+- Non-2xx HTTP responses pass an `analytics.APIError` to `Callback.Failure(msg, err)` with `StatusCode`, `StatusText`, and `Reason` (extracted from JSON `error`/`message`/`detail`/`reason` fields or raw body text).
+- Terminal client errors (such as `400`, `401`, `403`, `404`, `413`, `422`) fail immediately without retrying.
+- Retryable errors (`408`, `429`, `5xx`, and network/transport errors) retry within a bounded cycle (45 seconds by default, covering both HTTP request execution and backoff delays).
+- The SDK never exits the process.
+
+```go
+type myCallback struct{}
+
+func (myCallback) Success(msg analytics.Message) {}
+
+func (myCallback) Failure(msg analytics.Message, err error) {
+	var apiErr analytics.APIError
+	if errors.As(err, &apiErr) {
+		log.Printf("delivery failed: HTTP %d %s (%s)", apiErr.StatusCode, apiErr.StatusText, apiErr.Reason)
+		return
+	}
+	log.Printf("delivery failed: %v", err)
+}
+```
+
+## 4. `Client.Flush(context.Context) error`
+
+- `Flush(context.Context) error` is now part of the `analytics.Client` interface (custom mock implementations of `analytics.Client` must implement `Flush`).
+- Calling `client.Flush(ctx)` flushes queued messages and returns once their bounded retry cycle finishes or `ctx` expires (in which case `Flush` returns `ctx.Err()` while in-flight sends continue in the background).
