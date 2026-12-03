@@ -133,13 +133,13 @@ if err := client.Flush(ctx); err != nil {
 The Go SDK supports Gzip compression from version 4.1.0 and it is enabled by default. However, you can disable this feature by setting the `DisableGzip` parameter to `true` while initializing the SDK, as shown:
 
 ```go
-client, _ := analytics.NewWithConfig(WRITE_KEY,
+client, err := analytics.NewWithConfig(WRITE_KEY,
 		analytics.Config{
 			DataPlaneUrl: DATA_PLANE_URL,
 			Interval:     30 * time.Second,
 			BatchSize:    100,
 			Verbose:      true,
-			DisableGzip:  false  // Enables Gzip compression - set true to disable Gzip.
+			DisableGzip:  false, // Enables Gzip compression - set true to disable Gzip.
 		})
 ```
 

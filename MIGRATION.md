@@ -49,13 +49,14 @@ if err != nil {
 defer client.Close()
 ```
 
-With custom configuration:
+With custom configuration (including a `Callback` to inspect failed deliveries):
 
 ```go
 client, err := analytics.NewWithConfig(writeKey, analytics.Config{
 	DataPlaneUrl: "https://your-dataplane-url.example",
 	Interval:     30 * time.Second,
 	BatchSize:    100,
+	Callback:     myCallback{},
 })
 if err != nil {
 	log.Fatal(err)
@@ -65,9 +66,9 @@ defer client.Close()
 
 ## 3. Failed send reporting (`Callback.Failure` and `APIError`)
 
-- Non-2xx HTTP responses pass an `analytics.APIError` to `Callback.Failure(msg, err)` with `StatusCode`, `StatusText`, and `Reason` (extracted from JSON `error`/`message`/`detail`/`reason` fields or raw body text).
+- Non-2xx HTTP responses pass an `analytics.APIError` to `Callback.Failure(msg, err)` with `StatusCode`, `StatusText`, and `Reason` (extracted from JSON `error`/`message`/`detail`/`reason` fields or raw body text). If reading the error body fails after the HTTP status is received, `APIError` still preserves `StatusCode` and `StatusText`, and wraps the body read error in `ReadErr` (via `Unwrap`).
 - Terminal client errors (such as `400`, `401`, `403`, `404`, `413`, `422`) fail immediately without retrying.
-- Retryable errors (`408`, `429`, `5xx`, and network/transport errors) retry within a bounded cycle (45 seconds by default, covering both HTTP request execution and backoff delays).
+- Retryable errors (`408`, `429`, `5xx`, and network/transport errors) retry within a bounded foreground cycle (45 seconds by default, covering HTTP requests, response reads, HTTP 451 cluster-info refreshes, and backoff delays). If the foreground cycle expires while retries remain, `Callback.Failure` reports the cycle failure, `Flush` returns control, and remaining retries continue in the background while the client stays open.
 - The SDK never exits the process.
 
 ```go
@@ -88,4 +89,5 @@ func (myCallback) Failure(msg analytics.Message, err error) {
 ## 4. `Client.Flush(context.Context) error`
 
 - `Flush(context.Context) error` is now part of the `analytics.Client` interface (custom mock implementations of `analytics.Client` must implement `Flush`).
-- Calling `client.Flush(ctx)` flushes queued messages and returns once their bounded retry cycle finishes or `ctx` expires (in which case `Flush` returns `ctx.Err()` while in-flight sends continue in the background).
+- Calling `client.Flush(ctx)` flushes queued messages and returns `nil` once their foreground retry cycle finishes, or `ctx.Err()` if `ctx` expires first (while in-flight sends continue in the background).
+- A `nil` return from `Flush` means the flush cycle completed—it does not guarantee every event was accepted by the server. Register a `Config.Callback` to observe delivery failures.
