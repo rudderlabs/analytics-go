@@ -1,9 +1,9 @@
 name: Code Quality Checks
 on:
   push:
-    branches: ['master']
+    branches: ['master', 'v5.0.0']
   pull_request:
-    branches: ['master']
+    branches: ['master', 'v5.0.0']
     types: ['opened', 'reopened', 'synchronize', 'edited']
 
 permissions:
@@ -40,7 +40,7 @@ jobs:
       # Coverage of the SDK package only: Go 1.22+ also lists packages without tests (cmd/cli, example) at 0%,
       # which would make the totals differ between matrix versions.
       - name: Test Go
-        run: go test -race -covermode=atomic -coverpkg=github.com/rudderlabs/analytics-go/v4 -coverprofile=coverage.out ./... -v
+        run: go test -race -covermode=atomic -coverpkg=github.com/rudderlabs/analytics-go/v5 -coverprofile=coverage.out ./... -v
 
       - name: Report coverage
         env:

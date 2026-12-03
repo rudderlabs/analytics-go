@@ -5,17 +5,54 @@ import (
 	"time"
 )
 
-func TestConfigZeroValue(t *testing.T) {
-	c := Config{}
+func TestConfigRequiresDataPlaneUrl(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cfg   Config
+		field string
+	}{
+		{"zero value", Config{}, "DataPlaneUrl"},
+		{"whitespace", Config{DataPlaneUrl: "   "}, "DataPlaneUrl"},
+		{"whitespace overrides endpoint", Config{DataPlaneUrl: "  ", Endpoint: "https://dataplane.example.com"}, "DataPlaneUrl"},
+		{"missing scheme", Config{DataPlaneUrl: "dataplane.example.com"}, "DataPlaneUrl"},
+		{"scheme only", Config{DataPlaneUrl: "https://"}, "DataPlaneUrl"},
+		{"scheme and slashes only", Config{DataPlaneUrl: "https:///"}, "DataPlaneUrl"},
+		{"unsupported scheme", Config{DataPlaneUrl: "ftp://dataplane.example.com"}, "DataPlaneUrl"},
+		{"invalid endpoint", Config{Endpoint: "://bad"}, "Endpoint"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.cfg.validate()
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			e, ok := err.(ConfigError)
+			if !ok {
+				t.Fatalf("expected ConfigError, got %T: %v", err, err)
+			}
+			if e.Field != tc.field {
+				t.Fatalf("expected field %q, got %q (%v)", tc.field, e.Field, e)
+			}
+		})
+	}
+}
 
-	if err := c.validate(); err != nil {
-		t.Error("validating the zero-value configuration failed:", err)
+func TestConfigValidDataPlaneUrl(t *testing.T) {
+	for _, cfg := range []Config{
+		{DataPlaneUrl: "https://dataplane.example.com"},
+		{DataPlaneUrl: "https://dataplane.example.com/"},
+		{DataPlaneUrl: "http://localhost:8080/prefix/"},
+		{Endpoint: "https://dataplane.example.com"},
+	} {
+		if err := cfg.validate(); err != nil {
+			t.Errorf("validating valid config %+v failed: %v", cfg, err)
+		}
 	}
 }
 
 func TestConfigInvalidInterval(t *testing.T) {
 	c := Config{
-		Interval: -1 * time.Second,
+		DataPlaneUrl: "https://dataplane.example.com",
+		Interval:     -1 * time.Second,
 	}
 
 	if err := c.validate(); err == nil {
@@ -31,7 +68,8 @@ func TestConfigInvalidInterval(t *testing.T) {
 
 func TestConfigInvalidBatchSize(t *testing.T) {
 	c := Config{
-		BatchSize: -1,
+		DataPlaneUrl: "https://dataplane.example.com",
+		BatchSize:    -1,
 	}
 
 	if err := c.validate(); err == nil {
@@ -47,6 +85,7 @@ func TestConfigInvalidBatchSize(t *testing.T) {
 
 func TestConfigMaxMessageBytesHardLimit(t *testing.T) {
 	c := Config{
+		DataPlaneUrl:    "https://dataplane.example.com",
 		MaxMessageBytes: 5000000, // 5 MB > 4 MB limit
 	}
 
@@ -63,6 +102,7 @@ func TestConfigMaxMessageBytesHardLimit(t *testing.T) {
 
 func TestConfigMaxBatchBytesHardLimit(t *testing.T) {
 	c := Config{
+		DataPlaneUrl:  "https://dataplane.example.com",
 		MaxBatchBytes: 5000000, // 5 MB > 4 MB limit
 	}
 
