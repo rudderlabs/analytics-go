@@ -74,6 +74,7 @@ type client struct {
 	flushes   chan chan []*delivery
 	pendingMu sync.Mutex
 	pending   map[*delivery]struct{}
+	reports   reportQueue
 
 	// This HTTP client is used to send requests to the backend, it uses the
 	// HTTP transport provided in the configuration.
@@ -303,8 +304,9 @@ func (c *client) Close() (err error) {
 // Flush sends messages accepted before the call, including partial batches.
 // It waits up to 45 seconds. It can return earlier when every remaining retry
 // is scheduled at or beyond the deadline. A nil return ends the wait. Use
-// Callback to observe delivery. A caller deadline returns ctx.Err() and leaves
-// the open client responsible for outstanding messages.
+// Callback to observe delivery. Before returning nil, Flush queues any new
+// retained failure reports. The callback can run later. A caller deadline
+// returns ctx.Err() and leaves the open client responsible for outstanding messages.
 func (c *client) Flush(ctx context.Context) error {
 	select {
 	case <-c.quit:
@@ -336,20 +338,10 @@ func (c *client) Flush(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var callbacks []<-chan struct{}
 	for _, d := range pending {
-		if done := d.reportRetained(c); done != nil {
-			callbacks = append(callbacks, done)
-		}
+		d.reportRetained(c)
 	}
-	for _, done := range callbacks {
-		select {
-		case <-done:
-		case <-wait.Done():
-			return ctx.Err()
-		}
-	}
-	return nil
+	return ctx.Err()
 }
 
 func (c *client) pendingDeliveries() []*delivery {
@@ -663,6 +655,8 @@ func extractServerReason(body []byte) string {
 // Batch loop.
 func (c *client) loop() {
 	defer close(c.shutdown)
+	// Join the callback worker after the delivery workers finish queuing reports.
+	defer c.reports.worker.Wait()
 
 	wg := &sync.WaitGroup{}
 	defer wg.Wait()

@@ -74,8 +74,8 @@ func TestDeliveryKeepsAttemptBudgetAcrossFlushAndResize(t *testing.T) {
 		if !errors.As(o, &api) || api.StatusCode != 408 || o.RetryReason != "server-408" {
 			t.Fatalf("missing 408 details: %#v", o)
 		}
-	default:
-		t.Fatal("Flush returned before the retained report")
+	case <-time.After(time.Second):
+		t.Fatal("missing retained report")
 	}
 	if err := f.Flush(flushCtx(t)); err != nil {
 		t.Fatal(err)
@@ -275,5 +275,96 @@ func TestRetainedCallbackCannotBlockFlushPastDeadline(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("blocked callback held Flush beyond its deadline")
+	}
+}
+
+func TestFlushOrdersRetainedReportsAcrossDeliveries(t *testing.T) {
+	blocked, release := gate()
+	entered := make(chan struct{})
+	returned := make(chan struct{})
+	type report struct {
+		event string
+		kind  DeliveryKind
+	}
+	reports := make(chan report, 8)
+	cli, f := newFlushClient(t, Config{
+		maxRetryDuration: 100 * time.Millisecond,
+		RetryAfter:       func(int) time.Duration { return time.Minute },
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			return deliveryResponse(r, 503, "busy")
+		}),
+		Callback: testCallback{nil, func(msg Message, err error) {
+			event := msg.(Track).Event
+			var outcome DeliveryError
+			if !errors.As(err, &outcome) {
+				t.Errorf("unexpected failure: %v", err)
+				return
+			}
+			if event == "A" && !outcome.Final {
+				close(entered)
+				<-blocked
+				close(returned)
+			} else {
+				select {
+				case <-returned:
+				default:
+					t.Errorf("%s %s overtook the blocked A callback", event, outcome.Kind)
+				}
+			}
+			reports <- report{event, outcome.Kind}
+		}},
+	})
+	defer cli.Close()
+	defer release()
+	flushEvent := func(event string) {
+		t.Helper()
+		if err := cli.Enqueue(Track{UserId: "u", Event: event}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := f.Flush(ctx); err != nil {
+			t.Fatalf("Flush(%s) did not finish within its SDK budget: %v", event, err)
+		}
+	}
+
+	flushEvent("A")
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("A did not enter the callback")
+	}
+	flushEvent("B")
+	deliveries := cli.(*client).pendingDeliveries()
+	if len(deliveries) != 2 {
+		t.Fatalf("want two retained deliveries, got %d", len(deliveries))
+	}
+	// Close stops the scheduled retries, so both batches have a final failure.
+	// No further Flush can enqueue a missing retained report for B.
+	closed := make(chan error, 1)
+	go func() { closed <- cli.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	for _, d := range deliveries {
+		// The deadline is beyond the scheduled retry, so wait observes completion.
+		d.wait(ctx, time.Now().Add(time.Hour))
+		if ctx.Err() != nil {
+			release()
+			<-closed
+			t.Fatal("blocked callback held a delivery worker during shutdown")
+		}
+	}
+	release()
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	close(reports)
+	var got []report
+	for r := range reports {
+		got = append(got, r)
+	}
+	if len(got) != 4 || got[0] != (report{"A", DeliveryRetrying}) || got[1] != (report{"B", DeliveryRetrying}) ||
+		got[2].kind != DeliveryTerminal || got[3].kind != DeliveryTerminal || got[2].event == got[3].event {
+		t.Fatalf("unexpected callback sequence: %+v", got)
 	}
 }

@@ -15,9 +15,52 @@ type delivery struct {
 	changed chan struct{}
 	done    bool
 	nodes   map[*nodeDelivery]struct{}
-	// Each retained callback runs after the previous report. Final callbacks
-	// join the same sequence before notifying the application.
-	reportsDone <-chan struct{}
+}
+
+// One worker invokes queued callbacks for the client. A blocked callback only
+// holds up later reports; delivery workers can keep sending and admitting work.
+type reportQueue struct {
+	mu      sync.Mutex
+	pending []deliveryReport
+	worker  sync.WaitGroup
+}
+
+type deliveryReport struct {
+	msgs []message
+	err  error
+}
+
+func (r deliveryReport) notify(c *client) {
+	if r.err == nil {
+		c.notifySuccess(r.msgs)
+	} else {
+		c.notifyFailure(r.msgs, r.err)
+	}
+}
+
+func (q *reportQueue) enqueue(c *client, r deliveryReport) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.pending == nil {
+		q.worker.Add(1)
+		go q.drain(c)
+	}
+	q.pending = append(q.pending, r)
+}
+
+func (q *reportQueue) drain(c *client) {
+	defer q.worker.Done()
+	q.mu.Lock()
+	for len(q.pending) > 0 {
+		r := q.pending[0]
+		q.pending[0] = deliveryReport{}
+		q.pending = q.pending[1:]
+		q.mu.Unlock()
+		r.notify(c)
+		q.mu.Lock()
+	}
+	q.pending = nil
+	q.mu.Unlock()
 }
 
 type retryHistory struct {
@@ -75,44 +118,17 @@ func (d *delivery) wait(wait context.Context, deadline time.Time) {
 	}
 }
 
-func (d *delivery) reportRetained(c *client) <-chan struct{} {
-	type report struct {
-		msgs []message
-		err  DeliveryError
-	}
-	var reports []report
+func (d *delivery) reportRetained(c *client) {
 	d.mu.Lock()
-	previous := d.reportsDone
+	defer d.mu.Unlock()
 	for n := range d.nodes {
 		h := n.failure
 		if h.lastErr != nil && h.attempts > n.reported {
 			n.reported = h.attempts
-			reports = append(reports, report{n.msgs, newDeliveryError(DeliveryRetrying, h.lastErr, h.attempts, h.started)})
+			err := newDeliveryError(DeliveryRetrying, h.lastErr, h.attempts, h.started)
+			c.reports.enqueue(c, deliveryReport{n.msgs, err})
 		}
 	}
-	if len(reports) == 0 {
-		d.mu.Unlock()
-		return previous
-	}
-	done := make(chan struct{})
-	d.reportsDone = done
-	d.mu.Unlock()
-
-	// Hand off to the callback goroutine before releasing Flush. A slow
-	// callback must not hold the caller beyond its deadline.
-	started := make(chan struct{})
-	go func() {
-		defer close(done)
-		close(started)
-		if previous != nil {
-			<-previous
-		}
-		for _, r := range reports {
-			c.notifyFailure(r.msgs, r.err)
-		}
-	}()
-	<-started
-	return done
 }
 
 func (d *delivery) schedule(n *nodeDelivery, h retryHistory, next time.Time) {
@@ -123,22 +139,19 @@ func (d *delivery) schedule(n *nodeDelivery, h retryHistory, next time.Time) {
 }
 
 func (d *delivery) complete(c *client, n *nodeDelivery, err error) {
-	// Clear the retained state before invoking user code. The node stays
-	// active until its callback returns or the Flush deadline expires.
+	r := deliveryReport{n.msgs, err}
 	d.mu.Lock()
-	n.failure, n.retryAt = retryHistory{}, time.Time{}
-	previous := d.reportsDone
-	d.signal()
-	d.mu.Unlock()
-	if previous != nil {
-		<-previous
-	}
-	if err == nil {
-		c.notifySuccess(n.msgs)
+	if n.reported > 0 {
+		// Flush queued a retained report under this same lock.
+		c.reports.enqueue(c, r)
 	} else {
-		c.notifyFailure(n.msgs, err)
+		// An unreported delivery keeps its normal synchronous final callback.
+		n.failure, n.retryAt = retryHistory{}, time.Time{}
+		d.signal()
+		d.mu.Unlock()
+		r.notify(c)
+		d.mu.Lock()
 	}
-	d.mu.Lock()
 	delete(d.nodes, n)
 	d.signal()
 	d.mu.Unlock()
