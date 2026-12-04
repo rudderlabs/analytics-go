@@ -21,7 +21,7 @@ In v4, `DefaultEndpoint` (`https://hosted.rudderlabs.com`) was used when `DataPl
 In v5:
 
 - `DefaultEndpoint` is removed.
-- `Config.DataPlaneUrl` (or deprecated `Config.Endpoint`) is required and must be a valid `http://` or `https://` URL with a host. Missing, blank, or invalid URLs return a `ConfigError` at setup time.
+- `Config.DataPlaneUrl` (or deprecated `Config.Endpoint`) is required and must be a valid `http://` or `https://` URL with a host, and without a query string or fragment (a trailing `?` or `#` is also rejected). Missing, blank, or invalid URLs return a `ConfigError` at setup time.
 - `analytics.New(writeKey, dataPlaneUrl)` now returns `(analytics.Client, error)`.
 
 ### Before (v4)
@@ -69,6 +69,13 @@ defer client.Close()
 - Non-2xx HTTP responses pass an `analytics.APIError` to `Callback.Failure(msg, err)` with `StatusCode`, `StatusText`, and `Reason` (extracted from JSON `error`/`message`/`detail`/`reason` fields or raw body text). If reading the error body fails after the HTTP status is received, `APIError` still preserves `StatusCode` and `StatusText`, and wraps the body read error in `ReadErr` (via `Unwrap`).
 - Terminal client errors (such as `400`, `401`, `403`, `404`, `413`, `422`) fail immediately without retrying.
 - Retryable errors (`408`, `429`, `5xx`, and network/transport errors) retry within a bounded foreground cycle (45 seconds by default, covering HTTP requests, response reads, HTTP 451 cluster-info refreshes, and backoff delays). If the foreground cycle expires while retries remain, `Callback.Failure` reports the cycle failure, `Flush` returns control, and remaining retries continue in the background while the client stays open.
+- One message can receive more than one callback. The possible sequences are:
+  - `Success` only: the batch was accepted inside the foreground cycle.
+  - `Failure` only: the error is not retryable, the last retry attempt failed, or the client was closed before a background retry succeeded. This `Failure` is final.
+  - `Failure`, then `Success`: the foreground cycle ended, and a background retry delivered the message later.
+  - `Failure`, then another `Failure`: the foreground cycle ended, and the background retries also failed.
+- `Close` stops pending background retries. The `Failure` from the foreground cycle is then the last callback for that message.
+- Do not resend a message from `Callback.Failure` unless that failure is final. Otherwise the server can receive the message twice.
 - The SDK never exits the process.
 
 ```go
