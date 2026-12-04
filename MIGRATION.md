@@ -100,6 +100,8 @@ func (myCallback) Failure(msg analytics.Message, err error) {
 }
 ```
 
+A retryable response can include a `Retry-After` header in seconds. The client waits for the longer of that delay and the delay from `Config.RetryAfter`. The default client backoff starts at 100 ms before jitter and has a 10 s cap. A longer server delay still applies. If the delay reaches the batch's elapsed deadline, the client reports `DeliveryRetryExhausted` after the failed attempt.
+
 The client retries HTTP 408, 429, 5xx, and transport failures with the original message IDs. Each message has a budget of 10 batch requests and 300 seconds. Both limits carry across Flush calls and HTTP 451 cluster rediscovery. A retained message can later receive `Success` or one final `Failure`. Closing the client can stop a scheduled retry and produce a final failure with the last known cause. Delivery errors return control to the application.
 
 ## 4. Use `Client.Flush(context.Context) error`
