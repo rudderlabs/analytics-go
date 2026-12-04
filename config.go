@@ -65,7 +65,8 @@ type Config struct {
 	// The function is called with how many times the operation has been retried
 	// and is expected to return how long the client should wait before trying
 	// again.
-	// If not set the client will fallback to use a default retry policy.
+	// The default uses jittered exponential backoff with a 100 ms base and 10 s cap.
+	// A longer Retry-After delay from the server takes precedence.
 	RetryAfter func(int) time.Duration
 
 	// A function called by the client to generate unique message identifiers.

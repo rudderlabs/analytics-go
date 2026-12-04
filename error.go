@@ -24,6 +24,9 @@ type APIError struct {
 	// ReadErr is set if reading the HTTP error response body failed after the
 	// status line was received.
 	ReadErr error
+
+	// RetryAfter is the minimum retry delay requested by the server, when present.
+	RetryAfter time.Duration
 }
 
 func (e APIError) Unwrap() error {

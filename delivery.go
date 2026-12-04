@@ -290,6 +290,7 @@ func (c *client) sendNode(d *delivery, n *nodeDelivery, k, total int, h retryHis
 		} else if started {
 			delay = c.RetryAfter(h.attempts - 1)
 		}
+		delay = max(delay, api.RetryAfter)
 		next := time.Now().Add(delay)
 		if !next.Before(limit) {
 			fail(DeliveryRetryExhausted, h.lastErr)

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -24,6 +25,100 @@ func requireOutcome(t *testing.T, err error, kind DeliveryKind, attempts int) De
 
 func deliveryResponse(r *http.Request, status int, body string) (*http.Response, error) {
 	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+}
+
+func TestRetryAfterDelaySeconds(t *testing.T) {
+	for header, want := range map[string]time.Duration{
+		"": 0, "0": 0, " 02 ": 2 * time.Second, "-1": 0, "+2": 0, "1.5": 0,
+		"Sun, 06 Nov 1994 08:49:37 GMT": 0, "999999999999999999999x": 0,
+	} {
+		if got := parseRetryAfter(header); got != want {
+			t.Errorf("parseRetryAfter(%q) = %v, want %v", header, got, want)
+		}
+	}
+}
+
+func TestRetryAfterAllowsRecoveryAfterServerDelay(t *testing.T) {
+	var attempts atomic.Int32
+	var first time.Time
+	client, f := newFlushClient(t, Config{
+		NoProxySupport: true,
+		RetryAfter:     func(int) time.Duration { return 0 },
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			if attempts.Add(1) == 1 {
+				first = time.Now()
+				res, err := deliveryResponse(r, 408, "")
+				res.Header = http.Header{"Retry-After": {"1"}}
+				return res, err
+			}
+			if delay := time.Since(first); delay < time.Second {
+				t.Errorf("retried after %v, before the one-second floor", delay)
+			}
+			return deliveryResponse(r, 200, "")
+		}),
+	})
+	defer client.Close()
+	if err := client.Enqueue(Track{UserId: "a", Event: "retry-floor"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Flush(flushCtx(t)); err != nil {
+		t.Fatal(err)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("got %d requests, want two", attempts.Load())
+	}
+}
+
+// A delay beyond the elapsed budget must exhaust the batch after one request.
+func TestRetryAfterFloorSurvivesErrorBodyFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, header string
+		backoff      time.Duration
+	}{
+		{"server delay", "60", 0},
+		{"client backoff", "1", time.Minute},
+		{"large server delay", "999999999999999999999999", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failures := make(chan error, 2)
+			var requests atomic.Int32
+			client, f := newFlushClient(t, Config{
+				maxElapsedTime: 3 * time.Second,
+				NoProxySupport: true,
+				RetryAfter:     func(int) time.Duration { return tc.backoff },
+				Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					if requests.Add(1) > 1 {
+						return deliveryResponse(r, 200, "")
+					}
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Header:     http.Header{"Retry-After": {tc.header}},
+						Body:       io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF)),
+					}, nil
+				}),
+				Callback: testCallback{nil, func(_ Message, err error) { failures <- err }},
+			})
+			defer client.Close()
+			if err := client.Enqueue(Track{UserId: "a", Event: "retry-floor"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Flush(flushCtx(t)); err != nil {
+				t.Fatal(err)
+			}
+			if got := requests.Load(); got != 1 {
+				t.Fatalf("sent %d requests, want one", got)
+			}
+			select {
+			case err := <-failures:
+				outcome := requireOutcome(t, err, DeliveryRetryExhausted, 1)
+				if outcome.RetryReason != "server-503" || !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("lost response details: %#v", outcome)
+				}
+			default:
+				t.Fatal("missing final failure")
+			}
+		})
+	}
 }
 
 func TestDeliveryKeepsAttemptBudgetAcrossFlushAndResize(t *testing.T) {

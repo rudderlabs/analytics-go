@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -593,23 +594,32 @@ func (c *client) report(res *http.Response) (err error) {
 	const maxDiagnosticBytes = 64 << 10
 	body, err = io.ReadAll(io.LimitReader(res.Body, maxDiagnosticBytes))
 	reason := extractServerReason(body)
-	if err != nil {
-		// Reason holds only text the server sent. The local read error stays in ReadErr.
-		c.errorf("response %d %s - %s", res.StatusCode, statusText, err)
-		return APIError{
-			StatusCode: res.StatusCode,
-			StatusText: statusText,
-			Reason:     reason,
-			ReadErr:    err,
-		}
-	}
-
-	c.logf("response %d %s – %s", res.StatusCode, statusText, string(body))
-	return APIError{
+	apiErr := APIError{
 		StatusCode: res.StatusCode,
 		StatusText: statusText,
 		Reason:     reason,
+		ReadErr:    err,
+		RetryAfter: parseRetryAfter(res.Header.Get("Retry-After")),
 	}
+	if err != nil {
+		c.errorf("response %d %s - %s", res.StatusCode, statusText, err)
+	} else {
+		c.logf("response %d %s – %s", res.StatusCode, statusText, string(body))
+	}
+	return apiErr
+}
+
+func parseRetryAfter(header string) time.Duration {
+	value := strings.TrimSpace(header)
+	if value == "" || strings.Trim(value, "0123456789") != "" {
+		return 0
+	}
+	seconds, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || seconds > math.MaxInt64/int64(time.Second) {
+		// A valid delay larger than a Duration exceeds the batch's lifetime.
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 func resolveStatusText(statusCode int, rawStatus string) string {
