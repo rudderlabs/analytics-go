@@ -1,6 +1,8 @@
 package analytics
 
 import (
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -33,6 +35,9 @@ func TestConfigRequiresDataPlaneUrl(t *testing.T) {
 			e, ok := err.(ConfigError)
 			if !ok {
 				t.Fatalf("expected ConfigError, got %T: %v", err, err)
+			}
+			if !strings.HasPrefix(e.Reason, tc.field+" ") {
+				t.Errorf("wrong field in reason %q, want %s", e.Reason, tc.field)
 			}
 			if e.Field != tc.field {
 				t.Fatalf("expected field %q, got %q (%v)", tc.field, e.Field, e)
@@ -119,5 +124,26 @@ func TestConfigMaxBatchBytesHardLimit(t *testing.T) {
 
 	} else if e.Field != "MaxBatchBytes" || e.Value.(int) != 5000000 {
 		t.Error("invalid field error reported:", e)
+	}
+}
+
+func TestNormalizedDataPlaneRequestURL(t *testing.T) {
+	var requestURL string
+	client, f := newFlushClient(t, Config{
+		DataPlaneUrl: " https://host/path/ ",
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			requestURL = r.URL.String()
+			return testTransportOK.RoundTrip(r)
+		}),
+	})
+	defer client.Close()
+	if err := client.Enqueue(Track{UserId: "a", Event: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Flush(flushCtx(t)); err != nil {
+		t.Fatal(err)
+	}
+	if requestURL != "https://host/path/v1/batch" {
+		t.Fatalf("unexpected batch URL %q", requestURL)
 	}
 }

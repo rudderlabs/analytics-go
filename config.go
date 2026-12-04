@@ -130,14 +130,14 @@ func validateEndpoint(raw, field string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ConfigError{
-			Reason: "DataPlaneUrl must be a non-empty HTTP or HTTPS URL",
+			Reason: field + " must be a non-empty HTTP or HTTPS URL",
 			Field:  field,
 			Value:  raw,
 		}
 	}
 	if strings.ContainsAny(trimmed, "?#") {
 		return ConfigError{
-			Reason: "DataPlaneUrl must be a valid HTTP or HTTPS URL without query parameters or fragments",
+			Reason: field + " must be a valid HTTP or HTTPS URL without query parameters or fragments",
 			Field:  field,
 			Value:  raw,
 		}
@@ -149,7 +149,7 @@ func validateEndpoint(raw, field string) error {
 		parsed.RawQuery != "" ||
 		parsed.Fragment != "" {
 		return ConfigError{
-			Reason: "DataPlaneUrl must be a valid HTTP or HTTPS URL without query parameters or fragments",
+			Reason: field + " must be a valid HTTP or HTTPS URL without query parameters or fragments",
 			Field:  field,
 			Value:  raw,
 		}
