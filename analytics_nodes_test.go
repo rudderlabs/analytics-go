@@ -2,11 +2,13 @@ package analytics
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -256,5 +258,104 @@ func TestClientEmptyTruncatedBodyKeepsReasonEmpty(t *testing.T) {
 	}
 	if apiErr.ReadErr == nil {
 		t.Fatal("expected ReadErr to keep the local read error")
+	}
+}
+
+func enqueueTwoNodeBatch(t *testing.T, cfg Config, users ...string) Client {
+	t.Helper()
+	cfg.Interval = time.Hour
+	cfg.DisableGzip = true
+	cli, err := NewWithConfig(WRITE_KEY, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+	cli.(*client).totalNodes.Store(2)
+	for _, user := range users {
+		if err := cli.Enqueue(Track{UserId: user, AnonymousId: "anon", Event: "Route"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return cli
+}
+
+func TestNodeSendsRespectRequestLimit(t *testing.T) {
+	var active, requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		if active.Add(1) > 1 {
+			t.Error("overlapping node requests with a limit of one")
+		}
+		defer active.Add(-1)
+		time.Sleep(30 * time.Millisecond)
+	}))
+	defer server.Close()
+	a, b := usersForTwoNodes(t)
+	cli := enqueueTwoNodeBatch(t, Config{DataPlaneUrl: server.URL, maxConcurrentRequests: 1}, a, b)
+	if err := cli.Flush(flushCtx(t)); err != nil {
+		t.Fatal(err)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("got %d requests, want 2", got)
+	}
+}
+
+func TestRetryRegroupsMessagesAfterSiblingRefresh(t *testing.T) {
+	// These users hash to different nodes with two nodes. After the resize,
+	// moving1 changes from node 1 to node 2.
+	const stationary, moving = "stat0", "moving1"
+	started := make(chan struct{})
+	moved := make(chan struct{})
+	var delivered atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cluster-info" {
+			fmt.Fprint(w, `{"nodeCount":3}`)
+			return
+		}
+		var batch struct {
+			Batch []struct {
+				UserID string `json:"userId"`
+			} `json:"batch"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil || len(batch.Batch) != 1 {
+			t.Errorf("unexpected batch: %+v, %v", batch, err)
+			return
+		}
+		user := batch.Batch[0].UserID
+		if r.Header.Get("RS-nodeCount") == "2" {
+			if user == stationary {
+				select {
+				case <-started:
+				case <-r.Context().Done():
+					return
+				}
+				w.WriteHeader(http.StatusUnavailableForLegalReasons)
+				return
+			}
+			close(started)
+			select {
+			case <-moved:
+			case <-r.Context().Done():
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		want := strconv.FormatUint(uint64(crc32.ChecksumIEEE([]byte(user+":anon"))%3), 10)
+		if got := r.Header.Get("RS-targetNode"); got != want {
+			t.Errorf("target for %s: got %s, want %s", user, got, want)
+		}
+		delivered.Add(1)
+		if user == stationary {
+			close(moved)
+		}
+	}))
+	defer server.Close()
+	cli := enqueueTwoNodeBatch(t, Config{DataPlaneUrl: server.URL, RetryAfter: func(int) time.Duration { return 0 }}, stationary, moving)
+	if err := cli.Flush(flushCtx(t)); err != nil {
+		t.Fatal(err)
+	}
+	if got := delivered.Load(); got != 2 {
+		t.Fatalf("delivered %d events, want 2", got)
 	}
 }

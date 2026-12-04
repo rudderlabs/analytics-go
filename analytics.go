@@ -65,9 +65,10 @@ type client struct {
 	// The first channel is closed to signal the backend goroutine that it has
 	// to stop, then the second one is closed by the backend goroutine to signal
 	// that it has finished flushing all queued messages.
-	quit       chan struct{}
-	shutdown   chan struct{}
-	totalNodes atomic.Int64
+	quit         chan struct{}
+	shutdown     chan struct{}
+	totalNodes   atomic.Int64
+	requestSlots chan struct{}
 
 	// Flush sends a reply channel here; the backend goroutine answers with a
 	// channel closed once every send started before the request has finished.
@@ -101,14 +102,16 @@ func NewWithConfig(writeKey string, config Config) (cli Client, err error) {
 		return
 	}
 
+	config = makeConfig(config)
 	c := &client{
-		Config:   makeConfig(config),
-		key:      writeKey,
-		msgs:     make(chan Message, 100),
-		quit:     make(chan struct{}),
-		shutdown: make(chan struct{}),
-		flushes:  make(chan chan (<-chan struct{})),
-		http:     makeHttpClient(config.Transport),
+		Config:       config,
+		requestSlots: make(chan struct{}, config.maxConcurrentRequests),
+		key:          writeKey,
+		msgs:         make(chan Message, 100),
+		quit:         make(chan struct{}),
+		shutdown:     make(chan struct{}),
+		flushes:      make(chan chan (<-chan struct{})),
+		http:         makeHttpClient(config.Transport),
 	}
 	c.totalNodes.Store(1)
 
@@ -362,9 +365,8 @@ func (c *client) sendAsync(msgs []message, wg *sync.WaitGroup, ex *executor) {
 }
 
 // Split based on Anonymous ID
-func (c *client) getNodePayload(msgs []message) map[int][]message {
+func (c *client) getNodePayload(msgs []message, totalNodes int) map[int][]message {
 	nodePayload := make(map[int][]message)
-	totalNodes := int(c.totalNodes.Load())
 	for _, msg := range msgs {
 		userID, err := jsonparser.GetString(msg.json, "userId")
 		if err != nil && !errors.Is(err, jsonparser.KeyPathNotFoundError) {
@@ -378,7 +380,8 @@ func (c *client) getNodePayload(msgs []message) map[int][]message {
 		}
 		rudderId := userID + ":" + anonymousID
 		hashInt := crc32.ChecksumIEEE([]byte(rudderId))
-		nodePayload[int(hashInt)%totalNodes] = append(nodePayload[int(hashInt)%totalNodes], msg)
+		node := int(uint64(hashInt) % uint64(totalNodes))
+		nodePayload[node] = append(nodePayload[node], msg)
 	}
 	return nodePayload
 }
@@ -420,8 +423,8 @@ func (c *client) setNodeCount(ctx context.Context) {
 			c.errorf("fetching clusterInfo attempt #%d failed: %v", i+1, err)
 			continue
 		}
-		if nodeCount == 0 {
-			c.errorf("clusterInfo attempt #%d returned zero nodeCount, ignoring it", i+1)
+		if nodeCount <= 0 {
+			c.errorf("clusterInfo attempt #%d returned a nonpositive nodeCount, ignoring it", i+1)
 			continue
 		}
 		c.totalNodes.Store(int64(nodeCount))
@@ -429,7 +432,22 @@ func (c *client) setNodeCount(ctx context.Context) {
 	}
 }
 
+// One batch can send to several nodes. Count requests across all batches,
+// including cluster discovery, and release the slot before sleeping or retrying.
+func (c *client) acquireRequestSlot(ctx context.Context) error {
+	select {
+	case c.requestSlots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (c *client) clusterNodeCount(ctx context.Context) (int, error) {
+	if err := c.acquireRequestSlot(ctx); err != nil {
+		return 0, err
+	}
+	defer func() { <-c.requestSlots }()
 	url := c.Endpoint + "/cluster-info"
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
@@ -492,10 +510,10 @@ func (c *client) backgroundAttemptContext(deadline time.Time) (context.Context, 
 
 // uploadBackground runs one background attempt. The deferred cancel releases
 // the attempt's Close watcher even if the transport panics.
-func (c *client) uploadBackground(b []byte, targetNode string) error {
+func (c *client) uploadBackground(b []byte, targetNode, totalNodes int) error {
 	ctx, cancel := c.backgroundAttemptContext(time.Now().Add(c.maxRetryDuration))
 	defer cancel()
-	return c.upload(ctx, b, targetNode)
+	return c.upload(ctx, b, targetNode, totalNodes)
 }
 
 func (c *client) refreshNodeCountBackground() {
@@ -514,7 +532,7 @@ type deferredNodeRetry struct {
 
 // Send batch request.
 func (c *client) send(msgs []message, retryAttempt int, releaseFlush func()) {
-	deferred := c.sendForeground(msgs, retryAttempt, time.Now().Add(c.maxRetryDuration))
+	deferred := c.sendForeground(msgs, retryAttempt, 0, time.Now().Add(c.maxRetryDuration), nil)
 	if releaseFlush != nil {
 		releaseFlush()
 	}
@@ -524,7 +542,7 @@ func (c *client) send(msgs []message, retryAttempt int, releaseFlush func()) {
 	c.sendDeferredBackground(deferred)
 }
 
-func (c *client) sendForeground(msgs []message, retryAttempt int, deadline time.Time) []deferredNodeRetry {
+func (c *client) sendForeground(msgs []message, retryAttempt, startAttempt int, deadline time.Time, lastErr error) []deferredNodeRetry {
 	ts := c.now()
 	for i := range msgs {
 		err := msgs[i].setSentAt(ts)
@@ -534,10 +552,11 @@ func (c *client) sendForeground(msgs []message, retryAttempt int, deadline time.
 		}
 	}
 
-	nodePayload := c.getNodePayload(msgs)
+	totalNodes := int(c.totalNodes.Load())
+	nodePayload := c.getNodePayload(msgs, totalNodes)
 	if len(nodePayload) == 1 {
 		for k, b := range nodePayload {
-			return c.sendNodeForeground(k, b, retryAttempt, deadline)
+			return c.sendNodeForeground(k, totalNodes, b, retryAttempt, startAttempt, deadline, lastErr)
 		}
 	}
 
@@ -557,7 +576,7 @@ func (c *client) sendForeground(msgs []message, retryAttempt int, deadline time.
 					c.errorf("panic - %s", err)
 				}
 			}()
-			more := c.sendNodeForeground(k, b, retryAttempt, deadline)
+			more := c.sendNodeForeground(k, totalNodes, b, retryAttempt, startAttempt, deadline, lastErr)
 			if len(more) > 0 {
 				mu.Lock()
 				deferred = append(deferred, more...)
@@ -572,12 +591,11 @@ func (c *client) sendForeground(msgs []message, retryAttempt int, deadline time.
 // sendNodeForeground sends one node's messages until they succeed, fail
 // permanently, or the foreground deadline ends the retry cycle. It returns the
 // work to continue in the background.
-func (c *client) sendNodeForeground(k int, b []message, retryAttempt int, deadline time.Time) []deferredNodeRetry {
+func (c *client) sendNodeForeground(k, totalNodes int, b []message, retryAttempt, startAttempt int, deadline time.Time, lastErr error) []deferredNodeRetry {
 	const attempts = 10
 
 	// endCycle reports the last attempt's error, so a timer that wakes just past
 	// the deadline still gives the callback the server's details.
-	var lastErr error
 	endCycle := func(nextAttempt int, delay time.Duration) []deferredNodeRetry {
 		err := lastErr
 		if err == nil {
@@ -596,14 +614,11 @@ func (c *client) sendNodeForeground(k int, b []message, retryAttempt int, deadli
 		}}
 	}
 
-	for i := 0; i < attempts; i++ {
+	for i := startAttempt; i < attempts; i++ {
 		if time.Until(deadline) <= 0 {
 			return endCycle(i, 0)
 		}
 
-		// Get Node Count from Client
-		totalNodes := int(c.totalNodes.Load())
-		targetNode := strconv.Itoa(k % totalNodes)
 		marshalB, err := c.getMarshalled(b)
 		if err != nil {
 			c.errorf("marshalling messages - %s", err)
@@ -612,8 +627,11 @@ func (c *client) sendNodeForeground(k int, b []message, retryAttempt int, deadli
 		}
 
 		attemptCtx, cancel := context.WithDeadline(context.Background(), deadline)
-		err = c.upload(attemptCtx, marshalB, targetNode)
+		err = c.upload(attemptCtx, marshalB, k, totalNodes)
 		cancel()
+		if errors.Is(err, errNodeCountChanged) {
+			return c.sendForeground(b, retryAttempt, i, deadline, lastErr)
+		}
 		if err == nil {
 			c.notifySuccess(b)
 			return nil
@@ -676,7 +694,7 @@ func (c *client) sendNodeForeground(k int, b []message, retryAttempt int, deadli
 					retryAttempt: retryAttempt + 1,
 				}}
 			}
-			return c.sendForeground(b, retryAttempt+1, deadline)
+			return c.sendForeground(b, retryAttempt+1, 0, deadline, err)
 		}
 
 		if !isRetryableError(err) {
@@ -748,7 +766,8 @@ func (c *client) sendBackground(msgs []message, retryAttempt int, startAttempt i
 		}
 	}
 
-	nodePayload := c.getNodePayload(msgs)
+	totalNodes := int(c.totalNodes.Load())
+	nodePayload := c.getNodePayload(msgs, totalNodes)
 	keys := make([]int, 0, len(nodePayload))
 	for k := range nodePayload {
 		keys = append(keys, k)
@@ -761,8 +780,6 @@ func (c *client) sendBackground(msgs []message, retryAttempt int, startAttempt i
 			if c.isClosing() {
 				return
 			}
-			totalNodes := int(c.totalNodes.Load())
-			targetNode := strconv.Itoa(k % totalNodes)
 			marshalB, err := c.getMarshalled(b)
 			if err != nil {
 				c.errorf("marshalling messages - %s", err)
@@ -770,7 +787,11 @@ func (c *client) sendBackground(msgs []message, retryAttempt int, startAttempt i
 				break
 			}
 
-			err = c.uploadBackground(marshalB, targetNode)
+			err = c.uploadBackground(marshalB, k, totalNodes)
+			if errors.Is(err, errNodeCountChanged) {
+				c.sendBackground(b, retryAttempt, i)
+				break
+			}
 			if err == nil {
 				c.notifySuccess(b)
 				break
@@ -838,8 +859,17 @@ func isRetryableError(err error) bool {
 	return true
 }
 
-// Upload serialized batch message.
-func (c *client) upload(ctx context.Context, b []byte, targetNode string) error {
+var errNodeCountChanged = errors.New("cluster node count changed")
+
+// Upload with the same routing snapshot that grouped the messages.
+func (c *client) upload(ctx context.Context, b []byte, targetNode, totalNodes int) error {
+	if err := c.acquireRequestSlot(ctx); err != nil {
+		return err
+	}
+	defer func() { <-c.requestSlots }()
+	if int(c.totalNodes.Load()) != totalNodes {
+		return errNodeCountChanged
+	}
 	url := c.Endpoint + "/v1/batch"
 	var (
 		req      *http.Request
@@ -883,8 +913,8 @@ func (c *client) upload(ctx context.Context, b []byte, targetNode string) error 
 	req.Header.Add("Content-Type", "application/json")
 	req.Header.Add("Content-Length", strconv.Itoa(len(b)))
 	if !c.NoProxySupport {
-		req.Header.Add("RS-targetNode", targetNode)
-		req.Header.Add("RS-nodeCount", strconv.Itoa(int(c.totalNodes.Load())))
+		req.Header.Add("RS-targetNode", strconv.Itoa(targetNode))
+		req.Header.Add("RS-nodeCount", strconv.Itoa(totalNodes))
 		req.Header.Add("RS-userAgent", "serverSDK")
 	}
 	req.SetBasicAuth(c.key, "")
