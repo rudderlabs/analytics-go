@@ -406,12 +406,11 @@ func (c *client) setNodeCount(ctx context.Context) {
 		}
 		if i != 0 {
 			timer := time.NewTimer(200 * time.Millisecond)
+			// Stop only when ctx ends. Background callers cancel ctx on Close; the
+			// foreground drain keeps retrying until its own deadline.
 			select {
 			case <-timer.C:
 			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-c.quit:
 				timer.Stop()
 				return
 			}
@@ -475,12 +474,6 @@ func (c *client) isClosing() bool {
 	}
 }
 
-func (c *client) notifyRemainingNodesFailure(nodePayload map[int][]message, keys []int, fromIdx int, err error) {
-	for j := fromIdx; j < len(keys); j++ {
-		c.notifyFailure(nodePayload[keys[j]], err)
-	}
-}
-
 func (c *client) backgroundAttemptContext(deadline time.Time) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	stop := make(chan struct{})
@@ -495,6 +488,20 @@ func (c *client) backgroundAttemptContext(deadline time.Time) (context.Context, 
 		close(stop)
 		cancel()
 	}
+}
+
+// uploadBackground runs one background attempt. The deferred cancel releases
+// the attempt's Close watcher even if the transport panics.
+func (c *client) uploadBackground(b []byte, targetNode string) error {
+	ctx, cancel := c.backgroundAttemptContext(time.Now().Add(c.maxRetryDuration))
+	defer cancel()
+	return c.upload(ctx, b, targetNode)
+}
+
+func (c *client) refreshNodeCountBackground() {
+	ctx, cancel := c.backgroundAttemptContext(time.Now().Add(c.maxRetryDuration))
+	defer cancel()
+	c.setNodeCount(ctx)
 }
 
 type deferredNodeRetry struct {
@@ -518,8 +525,6 @@ func (c *client) send(msgs []message, retryAttempt int, releaseFlush func()) {
 }
 
 func (c *client) sendForeground(msgs []message, retryAttempt int, deadline time.Time) []deferredNodeRetry {
-	const attempts = 10
-
 	ts := c.now()
 	for i := range msgs {
 		err := msgs[i].setSentAt(ts)
@@ -530,150 +535,180 @@ func (c *client) sendForeground(msgs []message, retryAttempt int, deadline time.
 	}
 
 	nodePayload := c.getNodePayload(msgs)
-	keys := make([]int, 0, len(nodePayload))
-	for k := range nodePayload {
-		keys = append(keys, k)
-	}
-	sort.Ints(keys)
-
-	var deferred []deferredNodeRetry
-	for idx, k := range keys {
-		b := nodePayload[k]
-		for i := 0; i < attempts; i++ {
-			if time.Until(deadline) <= 0 {
-				err := context.DeadlineExceeded
-				c.errorf("%d messages failed foreground retry cycle after %d attempts: %s", len(b), i, err)
-				c.notifyFailure(b, err)
-				if !c.isClosing() {
-					deferred = append(deferred, deferredNodeRetry{
-						msgs:         b,
-						nextAttempt:  i,
-						delay:        0,
-						retryAttempt: retryAttempt,
-					})
-				}
-				break
-			}
-
-			// Get Node Count from Client
-			totalNodes := int(c.totalNodes.Load())
-			targetNode := strconv.Itoa(k % totalNodes)
-			marshalB, err := c.getMarshalled(b)
-			if err != nil {
-				c.errorf("marshalling messages - %s", err)
-				c.notifyFailure(b, err)
-				break
-			}
-
-			attemptCtx, cancel := context.WithDeadline(context.Background(), deadline)
-			err = c.upload(attemptCtx, marshalB, targetNode)
-			cancel()
-			if err == nil {
-				c.notifySuccess(b)
-				break
-			}
-
-			var apiErr APIError
-			if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnavailableForLegalReasons {
-				/*In case we have a scaleup/scaledown in the kubernetes nodes, We would recieve a status code of 451 from the Proxy server
-				We would then reset the node count by making a call to configure-info end point, then regenerate the payload at a node level
-				for only those nodes where we failed in sending the data and then recursively call the send function with the updated payload.
-				*/
-				const maxSleepTime = 300 * time.Second
-				sleepTimeOut := time.Duration(retryAttempt*5) * time.Second
-				if sleepTimeOut > maxSleepTime {
-					sleepTimeOut = maxSleepTime
-				}
-				remaining := time.Until(deadline)
-				if remaining <= 0 || sleepTimeOut >= remaining {
-					c.errorf("%d messages failed foreground retry cycle after HTTP 451: %s", len(b), err)
-					c.notifyRemainingNodesFailure(nodePayload, keys, idx, err)
-					if !c.isClosing() {
-						deferred = append(deferred, deferredNodeRetry{
-							msgs:               c.getRevisedMsgs(nodePayload, k),
-							nextAttempt:        0,
-							delay:              sleepTimeOut,
-							retryAttempt:       retryAttempt + 1,
-							refreshClusterInfo: true,
-						})
-					}
-					return deferred
-				}
-				if sleepTimeOut > 0 {
-					c.debugf("Retrying in %d seconds", int(sleepTimeOut.Seconds()))
-					timer := time.NewTimer(sleepTimeOut)
-					select {
-					case <-timer.C:
-					case <-c.quit:
-						timer.Stop()
-						c.errorf("%d messages dropped because they failed to be sent and the client was closed", len(b))
-						c.notifyRemainingNodesFailure(nodePayload, keys, idx, err)
-						return nil
-					}
-				}
-				refreshCtx, refreshCancel := context.WithDeadline(context.Background(), deadline)
-				c.setNodeCount(refreshCtx)
-				refreshCancel()
-				newMsgs := c.getRevisedMsgs(nodePayload, k)
-				if time.Until(deadline) <= 0 {
-					c.errorf("%d messages failed foreground retry cycle during cluster-info refresh: %s", len(b), err)
-					c.notifyRemainingNodesFailure(nodePayload, keys, idx, err)
-					if !c.isClosing() {
-						deferred = append(deferred, deferredNodeRetry{
-							msgs:         newMsgs,
-							nextAttempt:  0,
-							delay:        0,
-							retryAttempt: retryAttempt + 1,
-						})
-					}
-					return deferred
-				}
-				more := c.sendForeground(newMsgs, retryAttempt+1, deadline)
-				deferred = append(deferred, more...)
-				return deferred
-			}
-
-			if !isRetryableError(err) {
-				c.errorf("%d messages dropped due to non-retryable error: %s", len(b), err)
-				c.notifyFailure(b, err)
-				break
-			}
-
-			if i == attempts-1 {
-				c.errorf("%d messages dropped because they failed to be sent after %d attempts", len(b), attempts)
-				c.notifyFailure(b, err)
-				break
-			}
-
-			delay := c.RetryAfter(i)
-			remaining := time.Until(deadline)
-			if remaining <= 0 || delay >= remaining {
-				c.errorf("%d messages failed foreground retry cycle after %d attempts: %s", len(b), i+1, err)
-				c.notifyFailure(b, err)
-				if !c.isClosing() {
-					deferred = append(deferred, deferredNodeRetry{
-						msgs:         b,
-						nextAttempt:  i + 1,
-						delay:        delay,
-						retryAttempt: retryAttempt,
-					})
-				}
-				break
-			}
-
-			// Wait for either a retry timeout or the client to be closed.
-			timer := time.NewTimer(delay)
-			select {
-			case <-timer.C:
-			case <-c.quit:
-				timer.Stop()
-				c.errorf("%d messages dropped because they failed to be sent and the client was closed", len(b))
-				c.notifyRemainingNodesFailure(nodePayload, keys, idx, err)
-				return nil
-			}
+	if len(nodePayload) == 1 {
+		for k, b := range nodePayload {
+			return c.sendNodeForeground(k, b, retryAttempt, deadline)
 		}
 	}
+
+	// Send to every node at the same time. A slow or failing node must not use up
+	// the shared foreground deadline before another node gets its first attempt.
+	var (
+		mu       sync.Mutex
+		wg       sync.WaitGroup
+		deferred []deferredNodeRetry
+	)
+	for k, b := range nodePayload {
+		wg.Add(1)
+		go func(k int, b []message) {
+			defer wg.Done()
+			defer func() {
+				if err := recover(); err != nil {
+					c.errorf("panic - %s", err)
+				}
+			}()
+			more := c.sendNodeForeground(k, b, retryAttempt, deadline)
+			if len(more) > 0 {
+				mu.Lock()
+				deferred = append(deferred, more...)
+				mu.Unlock()
+			}
+		}(k, b)
+	}
+	wg.Wait()
 	return deferred
+}
+
+// sendNodeForeground sends one node's messages until they succeed, fail
+// permanently, or the foreground deadline ends the retry cycle. It returns the
+// work to continue in the background.
+func (c *client) sendNodeForeground(k int, b []message, retryAttempt int, deadline time.Time) []deferredNodeRetry {
+	const attempts = 10
+
+	// endCycle reports the last attempt's error, so a timer that wakes just past
+	// the deadline still gives the callback the server's details.
+	var lastErr error
+	endCycle := func(nextAttempt int, delay time.Duration) []deferredNodeRetry {
+		err := lastErr
+		if err == nil {
+			err = context.DeadlineExceeded
+		}
+		c.errorf("%d messages failed foreground retry cycle after %d attempts: %s", len(b), nextAttempt, err)
+		c.notifyFailure(b, err)
+		if c.isClosing() {
+			return nil
+		}
+		return []deferredNodeRetry{{
+			msgs:         b,
+			nextAttempt:  nextAttempt,
+			delay:        delay,
+			retryAttempt: retryAttempt,
+		}}
+	}
+
+	for i := 0; i < attempts; i++ {
+		if time.Until(deadline) <= 0 {
+			return endCycle(i, 0)
+		}
+
+		// Get Node Count from Client
+		totalNodes := int(c.totalNodes.Load())
+		targetNode := strconv.Itoa(k % totalNodes)
+		marshalB, err := c.getMarshalled(b)
+		if err != nil {
+			c.errorf("marshalling messages - %s", err)
+			c.notifyFailure(b, err)
+			return nil
+		}
+
+		attemptCtx, cancel := context.WithDeadline(context.Background(), deadline)
+		err = c.upload(attemptCtx, marshalB, targetNode)
+		cancel()
+		if err == nil {
+			c.notifySuccess(b)
+			return nil
+		}
+		lastErr = err
+
+		var apiErr APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnavailableForLegalReasons {
+			/*In case we have a scaleup/scaledown in the kubernetes nodes, We would recieve a status code of 451 from the Proxy server
+			We would then reset the node count by making a call to configure-info end point, then regenerate the payload at a node level
+			for this node's messages and then recursively call the send function with the updated payload.
+			*/
+			const maxSleepTime = 300 * time.Second
+			sleepTimeOut := time.Duration(retryAttempt*5) * time.Second
+			if sleepTimeOut > maxSleepTime {
+				sleepTimeOut = maxSleepTime
+			}
+			remaining := time.Until(deadline)
+			if remaining <= 0 || sleepTimeOut >= remaining {
+				c.errorf("%d messages failed foreground retry cycle after HTTP 451: %s", len(b), err)
+				c.notifyFailure(b, err)
+				if c.isClosing() {
+					return nil
+				}
+				return []deferredNodeRetry{{
+					msgs:               b,
+					nextAttempt:        0,
+					delay:              sleepTimeOut,
+					retryAttempt:       retryAttempt + 1,
+					refreshClusterInfo: true,
+				}}
+			}
+			if sleepTimeOut > 0 {
+				c.debugf("Retrying in %d seconds", int(sleepTimeOut.Seconds()))
+				timer := time.NewTimer(sleepTimeOut)
+				select {
+				case <-timer.C:
+				case <-c.quit:
+					timer.Stop()
+					c.errorf("%d messages dropped because they failed to be sent and the client was closed", len(b))
+					c.notifyFailure(b, err)
+					return nil
+				}
+			}
+			// Cluster discovery keeps retrying until the foreground deadline, also
+			// while Close drains the queue, so a recoverable routing change is not lost.
+			refreshCtx, refreshCancel := context.WithDeadline(context.Background(), deadline)
+			c.setNodeCount(refreshCtx)
+			refreshCancel()
+			if time.Until(deadline) <= 0 {
+				c.errorf("%d messages failed foreground retry cycle during cluster-info refresh: %s", len(b), err)
+				c.notifyFailure(b, err)
+				if c.isClosing() {
+					return nil
+				}
+				return []deferredNodeRetry{{
+					msgs:         b,
+					nextAttempt:  0,
+					delay:        0,
+					retryAttempt: retryAttempt + 1,
+				}}
+			}
+			return c.sendForeground(b, retryAttempt+1, deadline)
+		}
+
+		if !isRetryableError(err) {
+			c.errorf("%d messages dropped due to non-retryable error: %s", len(b), err)
+			c.notifyFailure(b, err)
+			return nil
+		}
+
+		if i == attempts-1 {
+			c.errorf("%d messages dropped because they failed to be sent after %d attempts", len(b), attempts)
+			c.notifyFailure(b, err)
+			return nil
+		}
+
+		delay := c.RetryAfter(i)
+		remaining := time.Until(deadline)
+		if remaining <= 0 || delay >= remaining {
+			return endCycle(i+1, delay)
+		}
+
+		// Wait for either a retry timeout or the client to be closed.
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-c.quit:
+			timer.Stop()
+			c.errorf("%d messages dropped because they failed to be sent and the client was closed", len(b))
+			c.notifyFailure(b, err)
+			return nil
+		}
+	}
+	return nil
 }
 
 func (c *client) sendDeferredBackground(deferred []deferredNodeRetry) {
@@ -692,9 +727,7 @@ func (c *client) sendDeferredBackground(deferred []deferredNodeRetry) {
 			}
 		}
 		if item.refreshClusterInfo {
-			refreshCtx, refreshCancel := c.backgroundAttemptContext(time.Now().Add(c.maxRetryDuration))
-			c.setNodeCount(refreshCtx)
-			refreshCancel()
+			c.refreshNodeCountBackground()
 			if c.isClosing() {
 				return
 			}
@@ -737,9 +770,7 @@ func (c *client) sendBackground(msgs []message, retryAttempt int, startAttempt i
 				break
 			}
 
-			attemptCtx, cancel := c.backgroundAttemptContext(time.Now().Add(c.maxRetryDuration))
-			err = c.upload(attemptCtx, marshalB, targetNode)
-			cancel()
+			err = c.uploadBackground(marshalB, targetNode)
 			if err == nil {
 				c.notifySuccess(b)
 				break
@@ -763,9 +794,7 @@ func (c *client) sendBackground(msgs []message, retryAttempt int, startAttempt i
 						return
 					}
 				}
-				refreshCtx, refreshCancel := c.backgroundAttemptContext(time.Now().Add(c.maxRetryDuration))
-				c.setNodeCount(refreshCtx)
-				refreshCancel()
+				c.refreshNodeCountBackground()
 				if c.isClosing() {
 					return
 				}
@@ -882,9 +911,7 @@ func (c *client) report(res *http.Response) (err error) {
 	body, err = io.ReadAll(res.Body)
 	reason := extractServerReason(body)
 	if err != nil {
-		if reason == "" {
-			reason = err.Error()
-		}
+		// Reason holds only text the server sent. The local read error stays in ReadErr.
 		c.errorf("response %d %s - %s", res.StatusCode, statusText, err)
 		return APIError{
 			StatusCode: res.StatusCode,

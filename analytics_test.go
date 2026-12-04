@@ -1347,15 +1347,14 @@ func TestClient451RespectsBatchDeadlineAndPreservesReason(t *testing.T) {
 }
 
 func TestClient451CloseNotifiesAllRemainingNodes(t *testing.T) {
-	var postCount int
+	var postCount int32
 	second451 := make(chan struct{}, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/cluster-info" {
 			_, _ = w.Write([]byte(`{"nodeCount":2}`))
 			return
 		}
-		postCount++
-		if postCount == 2 {
+		if atomic.AddInt32(&postCount, 1) == 2 {
 			select {
 			case second451 <- struct{}{}:
 			default:

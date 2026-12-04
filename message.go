@@ -23,7 +23,16 @@ type Callback interface {
 	Success(Message)
 
 	// This method is called for every message that failed to be sent to the
-	// API and will be discarded by the client.
+	// API. The error is an APIError when the server answered with a non-2xx
+	// status.
+	//
+	// When a foreground retry cycle (for example during Flush) ends while the
+	// error is still retryable, Failure is called and the client keeps retrying
+	// the message in the background. The same message can then receive Success
+	// or another Failure later. Failure is final when the error is not
+	// retryable, after the last retry attempt, or when the client is closed.
+	// Do not resend a message from Failure unless the failure is final, or the
+	// message can be delivered twice.
 	Failure(Message, error)
 }
 
