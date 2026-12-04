@@ -3,8 +3,10 @@ package analytics
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // APIError is returned to Callback.Failure when the RudderStack HTTP API
@@ -99,3 +101,50 @@ var (
 	// limit.
 	ErrMessageTooBig = errors.New("the message exceeds the maximum allowed size")
 )
+
+// DeliveryKind identifies what happened to a queued message.
+type DeliveryKind string
+
+const (
+	DeliveryRetrying        DeliveryKind = "retrying"
+	DeliveryRetryExhausted  DeliveryKind = "retry-exhausted"
+	DeliveryTerminal        DeliveryKind = "terminal"
+	DeliveryQueueFull       DeliveryKind = "queue-full"
+	DeliveryPayloadTooLarge DeliveryKind = "payload-too-large"
+)
+
+// DeliveryError is passed to Failure. Attempts counts batch HTTP requests,
+// including the original request. Elapsed includes retry delays and discovery.
+type DeliveryError struct {
+	Kind        DeliveryKind
+	Final       bool
+	RetryReason string
+	Attempts    int
+	Elapsed     time.Duration
+	Err         error
+}
+
+func (e DeliveryError) Error() string { return e.Err.Error() }
+func (e DeliveryError) Unwrap() error { return e.Err }
+
+func newDeliveryError(kind DeliveryKind, err error, attempts int, start time.Time) DeliveryError {
+	e := DeliveryError{Kind: kind, Final: kind != DeliveryRetrying, Attempts: attempts, Err: err}
+	if !start.IsZero() {
+		e.Elapsed = time.Since(start)
+	}
+	var api APIError
+	var network net.Error
+	switch {
+	case errors.As(err, &api):
+		if api.StatusCode == http.StatusUnauthorized {
+			e.RetryReason = "invalid-write-key"
+		} else {
+			e.RetryReason = fmt.Sprintf("server-%d", api.StatusCode)
+		}
+	case errors.As(err, &network) && network.Timeout():
+		e.RetryReason = "client-timeout"
+	case errors.As(err, &network):
+		e.RetryReason = "client-network"
+	}
+	return e
+}

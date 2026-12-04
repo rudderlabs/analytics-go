@@ -86,11 +86,10 @@ type Config struct {
 	// mock the current time.
 	maxConcurrentRequests int
 
-	// Maximum wall-clock duration for a single batch's retry cycle, including
-	// HTTP request execution and backoff delays. Defaults to
-	// defaultMaxRetryDuration (45s). Unexported so unit tests can use shorter
-	// durations.
+	// Foreground Flush wait and cumulative batch delivery budgets. Tests
+	// can use shorter durations.
 	maxRetryDuration time.Duration
+	maxElapsedTime   time.Duration
 
 	//This variable will disable checking for the cluster-info end point and
 	//split the payload at node level for multi node setup
@@ -279,6 +278,10 @@ func makeConfig(c Config) Config {
 
 	if c.maxRetryDuration <= 0 {
 		c.maxRetryDuration = defaultMaxRetryDuration
+	}
+
+	if c.maxElapsedTime <= 0 {
+		c.maxElapsedTime = 300 * time.Second
 	}
 
 	if c.uid == nil {

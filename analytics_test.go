@@ -931,7 +931,7 @@ func TestClientMarshalMessageError(t *testing.T) {
 
 	if err := <-errchan; err == nil {
 		t.Error("failure callback not triggered for unserializable message")
-	} else if _, ok := err.(*json.UnsupportedTypeError); !ok {
+	} else if target := new(json.UnsupportedTypeError); !errors.As(err, &target) {
 		t.Errorf("invalid error type returned by unserializable message: %T", err)
 	}
 }
@@ -971,7 +971,7 @@ func TestClientRoundTripperError(t *testing.T) {
 
 	if err := <-errchan; err == nil {
 		t.Error("failure callback not triggered for an invalid request")
-	} else if e, ok := err.(*url.Error); !ok {
+	} else if e := new(url.Error); !errors.As(err, &e) {
 		t.Errorf("invalid error returned by round tripper: %T: %s", err, err)
 	} else if e.Err != errorTest {
 		t.Errorf("invalid error returned by round tripper: %T: %s", e.Err, e.Err)
@@ -1003,7 +1003,7 @@ func TestClientRetryError(t *testing.T) {
 
 	if err := <-errchan; err == nil {
 		t.Error("failure callback not triggered for a retry falure")
-	} else if e, ok := err.(*url.Error); !ok {
+	} else if e := new(url.Error); !errors.As(err, &e) {
 		t.Errorf("invalid error returned by round tripper: %T: %s", err, err)
 	} else if e.Err != errorTest {
 		t.Errorf("invalid error returned by round tripper: %T: %s", e.Err, e.Err)
@@ -1091,7 +1091,7 @@ func TestClientMaxConcurrentRequests(t *testing.T) {
 
 	if err := <-errchan; err == nil {
 		t.Error("failure callback not triggered after reaching the request limit")
-	} else if err != ErrTooManyRequests {
+	} else if !errors.Is(err, ErrTooManyRequests) {
 		t.Errorf("invalid error returned by erroring response body: %T: %s", err, err)
 	}
 }
@@ -1481,9 +1481,11 @@ func TestClientFlushThenCloseDeliversHealthySecondNode(t *testing.T) {
 	if got := len(successes); got != 1 {
 		t.Fatalf("expected 1 success callback for healthy node 1, got %d", got)
 	}
-	if got := len(failures); got != 1 {
-		t.Fatalf("expected 1 failure callback for failing node 0, got %d", got)
+	if got := len(failures); got != 2 {
+		t.Fatalf("want retained and final failures for node 0, got %d", got)
 	}
+	requireOutcome(t, <-failures, DeliveryRetrying, 1)
+	requireOutcome(t, <-failures, DeliveryTerminal, 1)
 }
 
 func TestClientTruncated401BodyPreservesServerReasonAndReadErr(t *testing.T) {

@@ -386,50 +386,36 @@ func TestFlushReturnsErrClosedWhenClosedWhileWaiting(t *testing.T) {
 }
 
 func TestFlushRespectsBoundedRetryBudgetOnSlowServer(t *testing.T) {
-	failed := make(chan error, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-r.Context().Done():
-		case <-time.After(5 * time.Second):
-		}
-	}))
-	defer server.Close()
-
-	client, err := NewWithConfig(WRITE_KEY, Config{
-		DataPlaneUrl:     server.URL,
-		Interval:         time.Hour,
+	entered := make(chan struct{})
+	release, open := gate()
+	client, f := newFlushClient(t, Config{
 		maxRetryDuration: 150 * time.Millisecond,
-		Logger:           testLogger{t.Logf, t.Logf},
-		Callback: testCallback{
-			nil,
-			func(_ Message, e error) { failed <- e },
-		},
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			close(entered)
+			<-release // Model a transport that ignores request cancellation.
+			return testTransportOK.RoundTrip(r)
+		}),
+		Callback: testCallback{nil, func(_ Message, err error) { t.Errorf("unexpected failure before first result: %v", err) }},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer client.Close()
-
+	defer open()
 	if err := client.Enqueue(Track{UserId: "A", Event: "Slow"}); err != nil {
 		t.Fatal(err)
 	}
-
+	done := make(chan error, 1)
 	start := time.Now()
-	if err := client.Flush(context.Background()); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	elapsed := time.Since(start)
-	if elapsed > time.Second {
-		t.Fatalf("Flush exceeded retry budget: took %v", elapsed)
-	}
-
+	go func() { done <- f.Flush(context.Background()) }()
+	<-entered
 	select {
-	case err := <-failed:
-		if err == nil {
-			t.Fatal("expected non-nil failure error")
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("expected failure callback after retry budget expired")
+		if time.Since(start) < 150*time.Millisecond {
+			t.Fatal("Flush returned early with an active request")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("active request blocked Flush beyond its deadline")
 	}
 }
 

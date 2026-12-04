@@ -22,17 +22,9 @@ type Callback interface {
 	// the API.
 	Success(Message)
 
-	// This method is called for every message that failed to be sent to the
-	// API. The error is an APIError when the server answered with a non-2xx
-	// status.
-	//
-	// When a foreground retry cycle (for example during Flush) ends while the
-	// error is still retryable, Failure is called and the client keeps retrying
-	// the message in the background. The same message can then receive Success
-	// or another Failure later. Failure is final when the error is not
-	// retryable, after the last retry attempt, or when the client is closed.
-	// Do not resend a message from Failure unless the failure is final, or the
-	// message can be delivered twice.
+	// Failure receives a DeliveryError. When Final is false the client retains
+	// the message. A later callback reports success or final failure. Use
+	// errors.As to inspect DeliveryError and the underlying APIError.
 	Failure(Message, error)
 }
 
@@ -160,7 +152,7 @@ func (q *messageQueue) flush() (msgs []message) {
 }
 
 const (
-	defMaxBatchBytes   = 512000 // ~500 KB
-	defMaxMessageBytes = 32768  // ~32 KB
-	maxHardLimitBytes = 4194304 // 4 MB
+	defMaxBatchBytes   = 512000  // ~500 KB
+	defMaxMessageBytes = 32768   // ~32 KB
+	maxHardLimitBytes  = 4194304 // 4 MB
 )

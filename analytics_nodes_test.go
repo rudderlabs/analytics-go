@@ -167,8 +167,8 @@ func TestClientForegroundCycleEndReportsLastAPIError(t *testing.T) {
 	cli, err := NewWithConfig(WRITE_KEY, Config{
 		DataPlaneUrl:     server.URL,
 		Interval:         time.Hour,
-		maxRetryDuration: 100 * time.Millisecond,
-		RetryAfter:       func(int) time.Duration { return time.Second },
+		maxRetryDuration: 2 * time.Second,
+		RetryAfter:       func(int) time.Duration { return 5 * time.Second },
 		Logger:           testLogger{t.Logf, t.Logf},
 		Callback: testCallback{
 			nil,
