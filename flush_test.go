@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -379,5 +382,392 @@ func TestFlushReturnsErrClosedWhenClosedWhileWaiting(t *testing.T) {
 	}
 	if n := sent.Load(); n != 1 {
 		t.Fatalf("sent %d messages after Close, want 1", n)
+	}
+}
+
+func TestFlushRespectsBoundedRetryBudgetOnSlowServer(t *testing.T) {
+	entered := make(chan struct{})
+	release, open := gate()
+	client, f := newFlushClient(t, Config{
+		maxRetryDuration: 150 * time.Millisecond,
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			close(entered)
+			<-release // Model a transport that ignores request cancellation.
+			return testTransportOK.RoundTrip(r)
+		}),
+		Callback: testCallback{nil, func(_ Message, err error) { t.Errorf("unexpected failure before first result: %v", err) }},
+	})
+	defer client.Close()
+	defer open()
+	if err := client.Enqueue(Track{UserId: "A", Event: "Slow"}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { done <- f.Flush(context.Background()) }()
+	<-entered
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+		if time.Since(start) < 150*time.Millisecond {
+			t.Fatal("Flush returned early with an active request")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("active request blocked Flush beyond its deadline")
+	}
+}
+
+func TestFlushEarlyReturnContinuesBackgroundDelivery(t *testing.T) {
+	var attempts atomic.Int64
+	delivered := make(chan Message, 1)
+	releaseSecond := make(chan struct{})
+	firstDone := make(chan struct{})
+
+	client, f := newFlushClient(t, Config{
+		RetryAfter: func(int) time.Duration { return 20 * time.Millisecond },
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			n := attempts.Add(1)
+			if n == 1 {
+				close(firstDone)
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Status:     "503 Service Unavailable",
+					Body:       io.NopCloser(strings.NewReader(`{"error":"temporary"}`)),
+					Request:    r,
+				}, nil
+			}
+			<-releaseSecond
+			return testTransportOK.RoundTrip(r)
+		}),
+		Callback: testCallback{
+			func(m Message) { delivered <- m },
+			func(_ Message, err error) { t.Errorf("unexpected failure: %v", err) },
+		},
+	})
+	defer client.Close()
+
+	if err := client.Enqueue(Track{UserId: "A", Event: "Recover"}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := f.Flush(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Flush: got %v, want DeadlineExceeded", err)
+	}
+
+	<-firstDone
+	close(releaseSecond)
+
+	select {
+	case <-delivered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background retry did not deliver event after Flush returned early")
+	}
+}
+
+func TestFlushRetainsRetryableBatchForBackgroundRecovery(t *testing.T) {
+	var attempts atomic.Int64
+	failed := make(chan error, 1)
+	delivered := make(chan Message, 1)
+
+	client, err := NewWithConfig(WRITE_KEY, Config{
+		DataPlaneUrl:     DATA_PLANE_URL,
+		Interval:         time.Hour,
+		maxRetryDuration: 25 * time.Millisecond,
+		RetryAfter:       func(int) time.Duration { return 40 * time.Millisecond },
+		Logger:           testLogger{t.Logf, t.Logf},
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			if attempts.Add(1) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Status:     "503 Service Unavailable",
+					Body:       io.NopCloser(strings.NewReader(`{"error":"temporary outage"}`)),
+					Request:    r,
+				}, nil
+			}
+			return testTransportOK.RoundTrip(r)
+		}),
+		Callback: testCallback{
+			func(m Message) { delivered <- m },
+			func(_ Message, e error) { failed <- e },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := client.Enqueue(Track{UserId: "A", Event: "RecoverAfterBudget"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := client.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	select {
+	case err := <-failed:
+		var apiErr APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 APIError on foreground cycle failure, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected foreground cycle failure callback")
+	}
+
+	select {
+	case <-delivered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background retry did not deliver batch after foreground SDK deadline expired")
+	}
+	if n := attempts.Load(); n != 2 {
+		t.Fatalf("expected 2 total attempts (foreground + background recovery), got %d", n)
+	}
+}
+
+func TestClientCloseDeliversAfter451Refresh(t *testing.T) {
+	var posts atomic.Int64
+	var clusterCalls atomic.Int64
+	delivered := make(chan Message, 1)
+	failed := make(chan error, 1)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cluster-info" {
+			clusterCalls.Add(1)
+			_, _ = w.Write([]byte(`{"nodeCount":2}`))
+			return
+		}
+		if posts.Add(1) == 1 {
+			w.WriteHeader(http.StatusUnavailableForLegalReasons)
+			_, _ = w.Write([]byte(`{"error":"stale nodes"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	client, err := NewWithConfig(WRITE_KEY, Config{
+		DataPlaneUrl: server.URL,
+		Interval:     time.Hour,
+		Logger:       testLogger{t.Logf, t.Logf},
+		Callback: testCallback{
+			func(m Message) { delivered <- m },
+			func(_ Message, e error) { failed <- e },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Enqueue(Track{UserId: "u1", Event: "Close451"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-delivered:
+	case err := <-failed:
+		t.Fatalf("expected delivery after 451 refresh during Close, got failure: %v", err)
+	default:
+		t.Fatal("expected success callback after Close")
+	}
+	if clusterCalls.Load() < 1 || posts.Load() != 2 {
+		t.Fatalf("expected >=1 cluster-info and 2 posts, got cluster=%d posts=%d", clusterCalls.Load(), posts.Load())
+	}
+}
+
+func TestBackground503Then451RefreshesAndDelivers(t *testing.T) {
+	var posts atomic.Int64
+	var clusterCalls atomic.Int64
+	delivered := make(chan Message, 1)
+	failed := make(chan error, 4)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cluster-info" {
+			clusterCalls.Add(1)
+			_, _ = w.Write([]byte(`{"nodeCount":2}`))
+			return
+		}
+		switch posts.Add(1) {
+		case 1:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"temporary"}`))
+		case 2:
+			w.WriteHeader(http.StatusUnavailableForLegalReasons)
+			_, _ = w.Write([]byte(`{"error":"stale"}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewWithConfig(WRITE_KEY, Config{
+		DataPlaneUrl:     server.URL,
+		Interval:         time.Hour,
+		maxRetryDuration: 25 * time.Millisecond,
+		RetryAfter:       func(int) time.Duration { return 40 * time.Millisecond },
+		Logger:           testLogger{t.Logf, t.Logf},
+		Callback: testCallback{
+			func(m Message) { delivered <- m },
+			func(_ Message, e error) { failed <- e },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := client.Enqueue(Track{UserId: "u1", Event: "Bg451"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	select {
+	case <-delivered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected background 451 refresh and delivery")
+	}
+	if clusterCalls.Load() < 1 || posts.Load() != 3 {
+		t.Fatalf("expected cluster refresh and 3 posts, got cluster=%d posts=%d", clusterCalls.Load(), posts.Load())
+	}
+}
+
+func TestBackgroundTerminal401ReachesFailureCallback(t *testing.T) {
+	var attempts atomic.Int64
+	failures := make(chan error, 4)
+
+	client, err := NewWithConfig(WRITE_KEY, Config{
+		DataPlaneUrl:     DATA_PLANE_URL,
+		Interval:         time.Hour,
+		maxRetryDuration: 25 * time.Millisecond,
+		RetryAfter:       func(int) time.Duration { return 40 * time.Millisecond },
+		Logger:           testLogger{t.Logf, t.Logf},
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			if attempts.Add(1) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Status:     "503 Service Unavailable",
+					Body:       io.NopCloser(strings.NewReader(`{"error":"temporary outage"}`)),
+					Request:    r,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Status:     "401 Unauthorized",
+				Body:       io.NopCloser(strings.NewReader(`{"error":"revoked key"}`)),
+				Request:    r,
+			}, nil
+		}),
+		Callback: testCallback{
+			nil,
+			func(_ Message, e error) { failures <- e },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := client.Enqueue(Track{UserId: "u1", Event: "Bg401"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	var saw503, saw401 bool
+	timeout := time.After(2 * time.Second)
+	for !(saw503 && saw401) {
+		select {
+		case err := <-failures:
+			var apiErr APIError
+			if errors.As(err, &apiErr) {
+				if apiErr.StatusCode == http.StatusServiceUnavailable {
+					saw503 = true
+				}
+				if apiErr.StatusCode == http.StatusUnauthorized && apiErr.Reason == "revoked key" {
+					saw401 = true
+				}
+			}
+		case <-timeout:
+			t.Fatalf("did not receive both foreground 503 and background terminal 401 (saw503=%t saw401=%t)", saw503, saw401)
+		}
+	}
+}
+
+func TestBackgroundRetriesRespectMaxConcurrentRequests(t *testing.T) {
+	var inFlight atomic.Int64
+	var maxInFlight atomic.Int64
+	var attempts atomic.Int64
+	var rejected atomic.Int64
+
+	client, err := NewWithConfig(WRITE_KEY, Config{
+		DataPlaneUrl:          DATA_PLANE_URL,
+		Interval:              time.Hour,
+		BatchSize:             1,
+		maxConcurrentRequests: 1,
+		maxRetryDuration:      20 * time.Millisecond,
+		RetryAfter:            func(int) time.Duration { return 60 * time.Millisecond },
+		Logger:                testLogger{t.Logf, t.Logf},
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+			time.Sleep(15 * time.Millisecond)
+			if attempts.Add(1) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Status:     "503 Service Unavailable",
+					Body:       io.NopCloser(strings.NewReader(`{"error":"busy"}`)),
+					Request:    r,
+				}, nil
+			}
+			return testTransportOK.RoundTrip(r)
+		}),
+		Callback: testCallback{
+			nil,
+			func(_ Message, e error) {
+				if errors.Is(e, ErrTooManyRequests) {
+					rejected.Add(1)
+				}
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := client.Enqueue(Track{UserId: "u1", Event: "B1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	// Enqueue two more batches while B1 holds the sole concurrency slot in background retry.
+	if err := client.Enqueue(Track{UserId: "u2", Event: "B2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Enqueue(Track{UserId: "u3", Event: "B3"}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	if max := maxInFlight.Load(); max > 1 {
+		t.Fatalf("background retries exceeded maxConcurrentRequests=1: max in-flight was %d", max)
+	}
+	if rejected.Load() == 0 {
+		t.Fatal("expected concurrency limit rejection while background retry held the sole slot")
 	}
 }
