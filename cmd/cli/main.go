@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/rudderlabs/analytics-go/v4"
+	"github.com/rudderlabs/analytics-go/v5"
 	"github.com/segmentio/conf"
 )
 

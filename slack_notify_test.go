@@ -76,9 +76,9 @@ func TestReleaseNotificationContent(t *testing.T) {
 			output := t.TempDir() + "/output"
 			cmd := exec.Command("bash", "-c", script)
 			cmd.Env = append(os.Environ(),
-				"RELEASE_TAG=v4.5.6", "RELEASE_DATE=2026-10-28T12:00:00Z",
+				"RELEASE_TAG=v5.0.0", "RELEASE_DATE=2026-10-28T12:00:00Z",
 				"VALIDATION_RESULT="+tc.result,
-				"RELEASE_URL=https://github.com/rudderlabs/analytics-go/releases/tag/v4.5.6",
+				"RELEASE_URL=https://github.com/rudderlabs/analytics-go/releases/tag/v5.0.0",
 				"WORKFLOW_URL=https://github.com/rudderlabs/analytics-go/actions/runs/123",
 				"CENTRAL_RUN_URL=https://github.com/rudderlabs/rudder-sdk-e2e-tests/actions/runs/456",
 				"GITHUB_OUTPUT="+output)
@@ -103,7 +103,7 @@ func TestReleaseNotificationContent(t *testing.T) {
 				fields[key] = decoded
 			}
 			root, detail := fields["root_json"], fields["detail_json"]
-			if !strings.Contains(root, "Go SDK v4.5.6 | 2026-10-28 | "+tc.status) {
+			if !strings.Contains(root, "Go SDK v5.0.0 | 2026-10-28 | "+tc.status) {
 				t.Fatalf("wrong root: %q", root)
 			}
 			if strings.Contains(root, "https://") || strings.Contains(root, "Go proxy") {
@@ -111,7 +111,7 @@ func TestReleaseNotificationContent(t *testing.T) {
 			}
 			if !strings.Contains(detail, "Go proxy, delivery, and cleanup: "+tc.checks) ||
 				!strings.Contains(detail, "Central E2E run") ||
-				!strings.Contains(detail, "https://proxy.golang.org/github.com/rudderlabs/analytics-go/v4/@v/v4.5.6.info") {
+				!strings.Contains(detail, "https://proxy.golang.org/github.com/rudderlabs/analytics-go/v5/@v/v5.0.0.info") {
 				t.Fatalf("missing thread check results: %q", detail)
 			}
 		})
