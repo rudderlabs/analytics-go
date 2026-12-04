@@ -1,6 +1,6 @@
 # Migrating from v4 to v5
 
-RudderStack Go SDK `v5` bumps the Go module path to `github.com/rudderlabs/analytics-go/v5`, requires an explicit `DataPlaneUrl`, reports structured HTTP errors through `Callback.Failure`, exposes `Flush(context.Context) error` directly on `analytics.Client`, and bounds each batch retry cycle under one minute.
+RudderStack Go SDK `v5` bumps the Go module path to `github.com/rudderlabs/analytics-go/v5`, requires an explicit `DataPlaneUrl`, reports structured HTTP errors through `Callback.Failure`, exposes `Flush(context.Context) error` directly on `analytics.Client`, and limits the foreground Flush wait to 45 seconds.
 
 ## 1. Update module import path
 
@@ -64,19 +64,18 @@ if err != nil {
 defer client.Close()
 ```
 
-## 3. Failed send reporting (`Callback.Failure` and `APIError`)
+## 3. Inspect the delivery outcome in `Callback.Failure`
 
-- Non-2xx HTTP responses pass an `analytics.APIError` to `Callback.Failure(msg, err)` with `StatusCode`, `StatusText`, and `Reason` (extracted from JSON `error`/`message`/`detail`/`reason` fields or raw body text). If reading the error body fails after the HTTP status is received, `APIError` still preserves `StatusCode` and `StatusText`, and wraps the body read error in `ReadErr` (via `Unwrap`).
-- Terminal client errors (such as `400`, `401`, `403`, `404`, `413`, `422`) fail immediately without retrying.
-- Retryable errors (`408`, `429`, `5xx`, and network/transport errors) retry within a bounded foreground cycle (45 seconds by default, covering HTTP requests, response reads, HTTP 451 cluster-info refreshes, and backoff delays). If the foreground cycle expires while retries remain, `Callback.Failure` reports the cycle failure, `Flush` returns control, and remaining retries continue in the background while the client stays open.
-- One message can receive more than one callback. The possible sequences are:
-  - `Success` only: the batch was accepted inside the foreground cycle.
-  - `Failure` only: the error is not retryable, the last retry attempt failed, or `Close` stopped a retry that had not started.
-  - `Failure`, then `Success`: the foreground cycle ended, and a background retry delivered the message later.
-  - `Failure`, then another `Failure`: the foreground cycle ended, and the background retries also failed.
-- If `Close` stops a retry before it starts, the foreground `Failure` is the last callback. A background request already in flight can still report success or failure during `Close`, including a cancellation error on its final attempt.
-- Do not resend a message from `Callback.Failure` unless that failure is final. Otherwise the server can receive the message twice.
-- The SDK never exits the process.
+Use `errors.As(err, &outcome)` with an `analytics.DeliveryError` variable. The wrapper preserves the original HTTP, transport, or local error. Replace direct type assertions with `errors.As`, and use `errors.Is` for sentinel errors such as `analytics.ErrMessageTooBig`.
+
+| Outcome kind | Final | What the client does |
+| --- | --- | --- |
+| `DeliveryRetrying` | `false` | Retains the message. Leave retries to the client to avoid duplicate delivery. |
+| `DeliveryRetryExhausted` | `true` | Stops after the last attempt or when the next attempt cannot run within the elapsed budget. |
+| `DeliveryTerminal` | `true` | Stops after a terminal error such as HTTP 401, or when shutdown stops a pending retry. |
+| `DeliveryQueueFull`, `DeliveryPayloadTooLarge` | `true` | Drops the message before sending it. |
+
+`Attempts` counts batch requests. `Elapsed` measures time since the first request. For HTTP failures, `errors.As` also finds `analytics.APIError`, including `StatusCode`, `StatusText`, and the server's `Reason`. The client reads up to 64 KiB of the response body for diagnostics. A partial read preserves the HTTP status and wraps the read error. A timeout before headers has no HTTP status.
 
 ```go
 type myCallback struct{}
@@ -84,17 +83,29 @@ type myCallback struct{}
 func (myCallback) Success(msg analytics.Message) {}
 
 func (myCallback) Failure(msg analytics.Message, err error) {
-	var apiErr analytics.APIError
-	if errors.As(err, &apiErr) {
-		log.Printf("delivery failed: HTTP %d %s (%s)", apiErr.StatusCode, apiErr.StatusText, apiErr.Reason)
+	var outcome analytics.DeliveryError
+	if !errors.As(err, &outcome) {
 		return
 	}
-	log.Printf("delivery failed: %v", err)
+	if !outcome.Final {
+		log.Printf("SDK will retry after %d attempts: %v", outcome.Attempts, err)
+		return
+	}
+	var apiErr analytics.APIError
+	if errors.As(err, &apiErr) {
+		log.Printf("delivery ended (%s): HTTP %d %s", outcome.Kind, apiErr.StatusCode, apiErr.Reason)
+		return
+	}
+	log.Printf("delivery ended (%s): %v", outcome.Kind, err)
 }
 ```
 
-## 4. `Client.Flush(context.Context) error`
+The client retries HTTP 408, 429, 5xx, and transport failures with the original message IDs. Each message has a budget of 10 batch requests and 300 seconds. Both limits carry across Flush calls and HTTP 451 cluster rediscovery. A retained message can later receive `Success` or one final `Failure`. Closing the client can stop a scheduled retry and produce a final failure with the last known cause. Delivery errors return control to the application.
 
-- `Flush(context.Context) error` is now part of the `analytics.Client` interface (custom mock implementations of `analytics.Client` must implement `Flush`).
-- Calling `client.Flush(ctx)` flushes queued messages and returns `nil` once their foreground retry cycle finishes, or `ctx.Err()` if `ctx` expires first (while in-flight sends continue in the background).
-- A `nil` return from `Flush` means the flush cycle completed—it does not guarantee every event was accepted by the server. Register a `Config.Callback` to observe delivery failures.
+## 4. Use `Client.Flush(context.Context) error`
+
+Custom implementations of `analytics.Client`, including mocks, must implement `Flush`.
+
+`client.Flush(ctx)` starts or joins delivery of messages accepted before the call. One 45-second deadline covers all batches. Active requests and batches ready to send keep Flush waiting. If all remaining retries are scheduled at or beyond the deadline, Flush may return early. A caller cancellation returns `ctx.Err()`. Calling Flush on a closed client returns `analytics.ErrClosed`.
+
+A nil result means the foreground wait finished. Observe `Success` to confirm acceptance. When Flush releases a retained batch with a newly failed attempt, `Failure` reports its latest cause with `Final == false`. Background delivery continues while the client remains open.

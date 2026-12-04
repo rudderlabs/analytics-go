@@ -117,7 +117,7 @@ func main() {
 
 ## Flushing without closing
 
-In serverless or short-lived processes, call `Flush` to send queued messages and keep the client open. It blocks until messages enqueued before the call are sent (or fail after their bounded retry cycle), or until the context is done:
+In serverless or short-lived processes, call `Flush` to send queued messages and keep the client open. Flush waits up to 45 seconds for messages accepted before the call. It may return early when all remaining retries are scheduled at or beyond its deadline. A nil return ends the wait. Use delivery callbacks to observe acceptance, final failure, or a retained message that the client will retry.
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
