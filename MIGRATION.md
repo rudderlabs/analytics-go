@@ -71,10 +71,10 @@ defer client.Close()
 - Retryable errors (`408`, `429`, `5xx`, and network/transport errors) retry within a bounded foreground cycle (45 seconds by default, covering HTTP requests, response reads, HTTP 451 cluster-info refreshes, and backoff delays). If the foreground cycle expires while retries remain, `Callback.Failure` reports the cycle failure, `Flush` returns control, and remaining retries continue in the background while the client stays open.
 - One message can receive more than one callback. The possible sequences are:
   - `Success` only: the batch was accepted inside the foreground cycle.
-  - `Failure` only: the error is not retryable, the last retry attempt failed, or the client was closed before a background retry succeeded. This `Failure` is final.
+  - `Failure` only: the error is not retryable, the last retry attempt failed, or `Close` stopped a retry that had not started.
   - `Failure`, then `Success`: the foreground cycle ended, and a background retry delivered the message later.
   - `Failure`, then another `Failure`: the foreground cycle ended, and the background retries also failed.
-- `Close` stops pending background retries. The `Failure` from the foreground cycle is then the last callback for that message.
+- If `Close` stops a retry before it starts, the foreground `Failure` is the last callback. A background request already in flight can still report success or failure during `Close`, including a cancellation error on its final attempt.
 - Do not resend a message from `Callback.Failure` unless that failure is final. Otherwise the server can receive the message twice.
 - The SDK never exits the process.
 
