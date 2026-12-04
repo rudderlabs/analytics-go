@@ -3,9 +3,11 @@ package analytics
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1403,5 +1406,144 @@ func TestClient451CloseNotifiesAllRemainingNodes(t *testing.T) {
 	}
 	if count != 2 {
 		t.Fatalf("expected 2 failure callbacks across remaining nodes, got %d", count)
+	}
+}
+
+func TestClientFlushThenCloseDeliversHealthySecondNode(t *testing.T) {
+	var node0Hits, node1Hits int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cluster-info" {
+			_, _ = w.Write([]byte(`{"nodeCount":2}`))
+			return
+		}
+		target := r.Header.Get("RS-targetNode")
+		if target == "0" {
+			atomic.AddInt32(&node0Hits, 1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"node 0 overloaded"}`))
+			return
+		}
+		atomic.AddInt32(&node1Hits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	successes := make(chan Message, 4)
+	failures := make(chan error, 4)
+	cli, err := NewWithConfig(WRITE_KEY, Config{
+		DataPlaneUrl:     server.URL,
+		Interval:         time.Hour,
+		BatchSize:        2,
+		maxRetryDuration: 120 * time.Millisecond,
+		RetryAfter:       func(int) time.Duration { return 500 * time.Millisecond },
+		Logger:           testLogger{t.Logf, t.Logf},
+		Callback: testCallback{
+			func(m Message) { successes <- m },
+			func(_ Message, e error) { failures <- e },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli.(*client).totalNodes.Store(2)
+
+	// Pick two keys with explicit AnonymousId that deterministically hash to node 0 and node 1.
+	var user0, user1 string
+	for i := 0; i < 100 && (user0 == "" || user1 == ""); i++ {
+		uid := fmt.Sprintf("node-user-%d", i)
+		bucket := int(crc32.ChecksumIEEE([]byte(uid+":anon"))) % 2
+		if bucket == 0 && user0 == "" {
+			user0 = uid
+		} else if bucket == 1 && user1 == "" {
+			user1 = uid
+		}
+	}
+	if user0 == "" || user1 == "" {
+		t.Fatal("failed to find user IDs for both nodes")
+	}
+
+	if err := cli.Enqueue(Track{UserId: user0, AnonymousId: "anon", Event: "Node0Event"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Enqueue(Track{UserId: user1, AnonymousId: "anon", Event: "Node1Event"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cli.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if err := cli.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if got := atomic.LoadInt32(&node1Hits); got != 1 {
+		t.Fatalf("expected healthy node 1 to receive 1 request, got %d", got)
+	}
+	if got := len(successes); got != 1 {
+		t.Fatalf("expected 1 success callback for healthy node 1, got %d", got)
+	}
+	if got := len(failures); got != 1 {
+		t.Fatalf("expected 1 failure callback for failing node 0, got %d", got)
+	}
+}
+
+func TestClientTruncated401BodyPreservesServerReasonAndReadErr(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cluster-info" {
+			_, _ = w.Write([]byte(`{"nodeCount":1}`))
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("response writer does not support hijacking")
+			return
+		}
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack failed: %v", err)
+			return
+		}
+		body := `{"error":"invalid write key"}`
+		_, _ = buf.WriteString(fmt.Sprintf("HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body)+50, body))
+		_ = buf.Flush()
+		_ = conn.Close()
+	}))
+	defer server.Close()
+
+	errchan := make(chan error, 1)
+	client, err := NewWithConfig(WRITE_KEY, Config{
+		DataPlaneUrl: server.URL,
+		Interval:     time.Hour,
+		BatchSize:    1,
+		Logger:       testLogger{t.Logf, t.Logf},
+		Callback: testCallback{
+			nil,
+			func(_ Message, e error) { errchan <- e },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := client.Enqueue(Track{UserId: "u1", Event: "Truncated401"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	got := <-errchan
+	var apiErr APIError
+	if !errors.As(got, &apiErr) {
+		t.Fatalf("expected APIError, got %T: %v", got, got)
+	}
+	if apiErr.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", apiErr.StatusCode)
+	}
+	if apiErr.Reason != "invalid write key" {
+		t.Fatalf("expected server reason 'invalid write key', got %q", apiErr.Reason)
+	}
+	if apiErr.ReadErr == nil {
+		t.Fatalf("expected non-nil ReadErr on truncated body")
 	}
 }
