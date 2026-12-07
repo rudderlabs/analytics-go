@@ -42,13 +42,12 @@ jobs:
       - name: Test Go
         run: go test -race -covermode=atomic -coverpkg=github.com/rudderlabs/analytics-go/v4 -coverprofile=coverage.out ./... -v
 
-      - name: Report coverage
+      - name: Report and enforce coverage
         env:
           GO_MATRIX: ${{ matrix.go }}
         run: |
-          go tool cover -func=coverage.out > coverage-func.txt
+          make check-coverage
           total="$(tail -n 1 coverage-func.txt)"
-          echo "$total"
           echo "Go $GO_MATRIX SDK package coverage: \`$total\`" >> "$GITHUB_STEP_SUMMARY"
 
       # Advisory: an artifact service problem must not fail a required build check after the tests passed.
