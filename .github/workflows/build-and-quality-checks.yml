@@ -42,12 +42,13 @@ jobs:
       - name: Test Go
         run: go test -race -covermode=atomic -coverpkg=github.com/rudderlabs/analytics-go/v4 -coverprofile=coverage.out ./... -v
 
-      - name: Report and enforce coverage
+      - name: Report coverage
         env:
           GO_MATRIX: ${{ matrix.go }}
         run: |
-          make check-coverage
+          go tool cover -func=coverage.out > coverage-func.txt
           total="$(tail -n 1 coverage-func.txt)"
+          echo "$total"
           echo "Go $GO_MATRIX SDK package coverage: \`$total\`" >> "$GITHUB_STEP_SUMMARY"
 
       # Advisory: an artifact service problem must not fail a required build check after the tests passed.
@@ -58,6 +59,9 @@ jobs:
         with:
           name: coverage-report
           path: coverage.out
+
+      - name: Enforce coverage minimum
+        run: make check-coverage
 
       # Fork PRs do not receive SONAR_TOKEN. Keep scan failures advisory.
       - name: SonarQube Scan

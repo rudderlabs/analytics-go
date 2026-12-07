@@ -12,6 +12,7 @@ test: ## Run tests
 
 .PHONY: check-coverage
 check-coverage: ## Verify coverage.out total meets COVERAGE_MIN
+	@awk -v m="$(COVERAGE_MIN)" 'BEGIN { if (m !~ /^[0-9]+(\.[0-9]+)?$$/ || m + 0 < 0 || m + 0 > 100) { printf "Invalid COVERAGE_MIN: %s (expected a number between 0 and 100)\n", m > "/dev/stderr"; exit 1 } }'
 	@$(GO) tool cover -func=coverage.out > coverage-func.txt
 	@total="$$(tail -n 1 coverage-func.txt)"; \
 	echo "$$total"; \
