@@ -13,6 +13,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         go: ${{ github.event_name == 'push' && fromJSON('["go.mod"]') || fromJSON('["1.19", "go.mod", "stable"]') }}
 
