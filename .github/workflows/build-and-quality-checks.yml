@@ -13,6 +13,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         go: ${{ github.event_name == 'push' && fromJSON('["go.mod"]') || fromJSON('["1.19", "go.mod", "stable"]') }}
 
@@ -59,6 +60,9 @@ jobs:
         with:
           name: coverage-report
           path: coverage.out
+
+      - name: Enforce coverage minimum
+        run: make check-coverage
 
       # Fork PRs do not receive SONAR_TOKEN. Keep scan failures advisory.
       - name: SonarQube Scan
