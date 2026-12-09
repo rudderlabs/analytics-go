@@ -35,7 +35,7 @@ type Client interface {
 	// This is the main method you'll be using, a typical flow would look like
 	// this:
 	//
-	//	client := analytics.New(writeKey)
+	//	client, err := analytics.New(writeKey, dataPlaneUrl)
 	//	...
 	//	client.Enqueue(analytics.Track{ ... })
 	//	...
@@ -77,16 +77,14 @@ type client struct {
 	http http.Client
 }
 
-// Instantiate a new client that uses the write key passed as first argument to
-// send messages to the backend.
+// Instantiate a new client that uses the write key and data plane URL passed
+// as arguments to send messages to the backend.
 // The client is created with the default configuration.
-func New(writeKey string, dataPlaneUrl string) Client {
-	// Here we can ignore the error because the default config is always valid.
-	config := Config{
+// Returns an error if dataPlaneUrl is empty or invalid.
+func New(writeKey string, dataPlaneUrl string) (Client, error) {
+	return NewWithConfig(writeKey, Config{
 		DataPlaneUrl: dataPlaneUrl,
-	}
-	c, _ := NewWithConfig(writeKey, config)
-	return c
+	})
 }
 
 // Instantiate a new client that uses the write key and configuration passed as

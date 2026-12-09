@@ -1,7 +1,7 @@
 name: Check PR title
 on:
   pull_request:
-    branches: ['master']
+    branches: ['master', 'v5.0.0']
     types: ['opened', 'reopened', 'edited', 'synchronize']
 
 permissions: {}

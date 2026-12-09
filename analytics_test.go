@@ -132,7 +132,7 @@ var (
 	})
 
 	WRITE_KEY      = "WRITE_KEY"
-	DATA_PLANE_URL = "DATA_PLANE_URL"
+	DATA_PLANE_URL = "https://dataplane.example.com"
 )
 
 func fixture(name string) string {
@@ -262,9 +262,10 @@ func TestClientReportsVersion(t *testing.T) {
 	})
 
 	client, err := NewWithConfig(WRITE_KEY, Config{
-		Transport:   transport,
-		BatchSize:   1,
-		DisableGzip: true,
+		DataPlaneUrl: DATA_PLANE_URL,
+		Transport:    transport,
+		BatchSize:    1,
+		DisableGzip:  true,
 	})
 	if err != nil {
 		t.Fatal("creating client:", err)
@@ -400,8 +401,12 @@ func (c *customMessage) Validate() error {
 }
 
 func TestEnqueuingCustomTypeFails(t *testing.T) {
-	client := New(WRITE_KEY, DATA_PLANE_URL)
-	err := client.Enqueue(&customMessage{})
+	client, err := New(WRITE_KEY, DATA_PLANE_URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	err = client.Enqueue(&customMessage{})
 
 	if err.Error() != "messages with custom types cannot be enqueued: *analytics.customMessage" {
 		t.Errorf("invalid/missing error when queuing unsupported message: %v", err)
@@ -409,13 +414,32 @@ func TestEnqueuingCustomTypeFails(t *testing.T) {
 }
 
 func TestEnqueuingNilMessageFails(t *testing.T) {
-	client := New(WRITE_KEY, DATA_PLANE_URL)
+	client, err := New(WRITE_KEY, DATA_PLANE_URL)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer client.Close()
 
 	for _, msg := range []Message{nil, (*Track)(nil)} {
 		err := client.Enqueue(msg)
 		if err == nil || err.Error() != "messages with custom types cannot be enqueued: <nil>" {
 			t.Errorf("invalid/missing error when queuing nil message %T: %v", msg, err)
+		}
+	}
+}
+
+func TestNewRequiresDataPlaneUrl(t *testing.T) {
+	for _, raw := range []string{"", "   ", "https://", "dataplane.example.com"} {
+		client, err := New(WRITE_KEY, raw)
+		if err == nil {
+			client.Close()
+			t.Fatalf("expected error for dataPlaneUrl %q", raw)
+		}
+		if client != nil {
+			t.Fatalf("expected nil client for dataPlaneUrl %q", raw)
+		}
+		if _, ok := err.(ConfigError); !ok {
+			t.Fatalf("expected ConfigError for %q, got %T: %v", raw, err, err)
 		}
 	}
 }
@@ -803,7 +827,10 @@ func TestTrackWithIntegrations(t *testing.T) {
 }
 
 func TestClientCloseTwice(t *testing.T) {
-	client := New(WRITE_KEY, DATA_PLANE_URL)
+	client, err := New(WRITE_KEY, DATA_PLANE_URL)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if err := client.Close(); err != nil {
 		t.Error("closing a client should not a return an error")
@@ -820,7 +847,8 @@ func TestClientCloseTwice(t *testing.T) {
 
 func TestClientConfigError(t *testing.T) {
 	client, err := NewWithConfig(WRITE_KEY, Config{
-		Interval: -1 * time.Second,
+		DataPlaneUrl: DATA_PLANE_URL,
+		Interval:     -1 * time.Second,
 	})
 
 	if err == nil {
@@ -838,7 +866,10 @@ func TestClientConfigError(t *testing.T) {
 }
 
 func TestClientEnqueueError(t *testing.T) {
-	client := New(WRITE_KEY, DATA_PLANE_URL)
+	client, err := New(WRITE_KEY, DATA_PLANE_URL)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer client.Close()
 
 	if err := client.Enqueue(testErrorMessage{}); err != errorTest {
@@ -851,7 +882,8 @@ func TestClientCallback(t *testing.T) {
 	errchan := make(chan error, 1)
 
 	client, _ := NewWithConfig(WRITE_KEY, Config{
-		Logger: testLogger{t.Logf, t.Logf},
+		DataPlaneUrl: DATA_PLANE_URL,
+		Logger:       testLogger{t.Logf, t.Logf},
 		Callback: testCallback{
 			func(m Message) { reschan <- true },
 			func(m Message, e error) { errchan <- e },
@@ -876,7 +908,8 @@ func TestClientMarshalMessageError(t *testing.T) {
 	errchan := make(chan error, 1)
 
 	client, _ := NewWithConfig(WRITE_KEY, Config{
-		Logger: testLogger{t.Logf, t.Logf},
+		DataPlaneUrl: DATA_PLANE_URL,
+		Logger:       testLogger{t.Logf, t.Logf},
 		Callback: testCallback{
 			nil,
 			func(m Message, e error) { errchan <- e },
@@ -901,24 +934,19 @@ func TestClientMarshalMessageError(t *testing.T) {
 }
 
 func TestClientNewRequestError(t *testing.T) {
-	errchan := make(chan error, 1)
-
-	client, _ := NewWithConfig(WRITE_KEY, Config{
+	client, err := NewWithConfig(WRITE_KEY, Config{
 		DataPlaneUrl: "://localhost:80", // Malformed endpoint URL.
 		Logger:       testLogger{t.Logf, t.Logf},
-		Callback: testCallback{
-			nil,
-			func(m Message, e error) { errchan <- e },
-		},
-		Transport:   testTransportOK,
-		DisableGzip: true,
+		Transport:    testTransportOK,
+		DisableGzip:  true,
 	})
 
-	client.Enqueue(Track{UserId: "A", Event: "B"})
-	client.Close()
-
-	if err := <-errchan; err == nil {
-		t.Error("failure callback not triggered for an invalid request")
+	if err == nil {
+		client.Close()
+		t.Fatal("expected error for malformed DataPlaneUrl")
+	}
+	if _, ok := err.(ConfigError); !ok {
+		t.Fatalf("expected ConfigError, got %T: %v", err, err)
 	}
 }
 
@@ -926,7 +954,8 @@ func TestClientRoundTripperError(t *testing.T) {
 	errchan := make(chan error, 1)
 
 	client, _ := NewWithConfig(WRITE_KEY, Config{
-		Logger: testLogger{t.Logf, t.Logf},
+		DataPlaneUrl: DATA_PLANE_URL,
+		Logger:       testLogger{t.Logf, t.Logf},
 		Callback: testCallback{
 			nil,
 			func(m Message, e error) { errchan <- e },
@@ -950,7 +979,8 @@ func TestClientRetryError(t *testing.T) {
 	errchan := make(chan error, 1)
 
 	client, _ := NewWithConfig(WRITE_KEY, Config{
-		Logger: testLogger{t.Logf, t.Logf},
+		DataPlaneUrl: DATA_PLANE_URL,
+		Logger:       testLogger{t.Logf, t.Logf},
 		Callback: testCallback{
 			nil,
 			func(m Message, e error) { errchan <- e },
@@ -983,7 +1013,8 @@ func TestClientResponse400(t *testing.T) {
 	errchan := make(chan error, 1)
 
 	client, _ := NewWithConfig(WRITE_KEY, Config{
-		Logger: testLogger{t.Logf, t.Logf},
+		DataPlaneUrl: DATA_PLANE_URL,
+		Logger:       testLogger{t.Logf, t.Logf},
 		Callback: testCallback{
 			nil,
 			func(m Message, e error) { errchan <- e },
@@ -1004,7 +1035,8 @@ func TestClientResponseBodyError(t *testing.T) {
 	errchan := make(chan error, 1)
 
 	client, _ := NewWithConfig(WRITE_KEY, Config{
-		Logger: testLogger{t.Logf, t.Logf},
+		DataPlaneUrl: DATA_PLANE_URL,
+		Logger:       testLogger{t.Logf, t.Logf},
 		Callback: testCallback{
 			nil,
 			func(m Message, e error) { errchan <- e },
@@ -1028,7 +1060,8 @@ func TestClientMaxConcurrentRequests(t *testing.T) {
 	errchan := make(chan error, 1)
 
 	client, _ := NewWithConfig(WRITE_KEY, Config{
-		Logger: testLogger{t.Logf, t.Logf},
+		DataPlaneUrl: DATA_PLANE_URL,
+		Logger:       testLogger{t.Logf, t.Logf},
 		Callback: testCallback{
 			func(m Message) { reschan <- true },
 			func(m Message, e error) { errchan <- e },

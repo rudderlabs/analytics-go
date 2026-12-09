@@ -76,6 +76,9 @@ func runHook(t *testing.T, cfg Config, msg Message) hookResult {
 		func(_ Message, err error) { mu.Lock(); defer mu.Unlock(); r.failures = append(r.failures, err) },
 	}
 	cfg.Logger = r.log
+	if cfg.DataPlaneUrl == "" && cfg.Endpoint == "" {
+		cfg.DataPlaneUrl = DATA_PLANE_URL
+	}
 	cfg.Verbose, cfg.DisableGzip, cfg.NoProxySupport = true, true, true
 	cfg.BatchSize = 1
 	cfg.now, cfg.uid = mockTime, mockId
@@ -146,7 +149,7 @@ func TestBeforeEnqueueNilDrop(t *testing.T) {
 
 func TestBeforeEnqueueClosedClient(t *testing.T) {
 	calls := 0
-	c, err := NewWithConfig(WRITE_KEY, Config{BeforeEnqueue: func(Message) Message { calls++; return nil }})
+	c, err := NewWithConfig(WRITE_KEY, Config{DataPlaneUrl: DATA_PLANE_URL, BeforeEnqueue: func(Message) Message { calls++; return nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +376,7 @@ func TestBeforeEnqueueOnceAcrossRetries(t *testing.T) {
 }
 
 func TestBeforeEnqueueOptionValidation(t *testing.T) {
-	if c, err := NewWithConfig(WRITE_KEY, Config{BeforeEnqueueOnError: BeforeEnqueueErrorPolicy(99)}); err == nil || c != nil {
+	if c, err := NewWithConfig(WRITE_KEY, Config{DataPlaneUrl: DATA_PLANE_URL, BeforeEnqueueOnError: BeforeEnqueueErrorPolicy(99)}); err == nil || c != nil {
 		t.Fatal("invalid policy accepted")
 	}
 	for _, policy := range []BeforeEnqueueErrorPolicy{BeforeEnqueueOnErrorSend, BeforeEnqueueOnErrorDrop} {
@@ -458,7 +461,7 @@ func TestBeforeEnqueueConformance(t *testing.T) {
 				t.Skip(tt.skip)
 			}
 			if tt.id == "invalid_policy_config" {
-				if c, err := NewWithConfig(WRITE_KEY, Config{BeforeEnqueueOnError: BeforeEnqueueErrorPolicy(99)}); err == nil || c != nil {
+				if c, err := NewWithConfig(WRITE_KEY, Config{DataPlaneUrl: DATA_PLANE_URL, BeforeEnqueueOnError: BeforeEnqueueErrorPolicy(99)}); err == nil || c != nil {
 					t.Fatal("invalid policy accepted")
 				}
 				return

@@ -3,6 +3,8 @@ package analytics
 import (
 	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,8 +21,8 @@ type Config struct {
 	// Deprecated: Endpoint is deprecated, will be removed in next releases. Use DataPlaneUrl.
 	Endpoint string
 
-	// The endpoint to which the client connect and send their messages, set to
-	// `DefaultEndpoint` by default.
+	// The required data plane URL to which the client connects and sends
+	// messages.
 	DataPlaneUrl string
 
 	// The flushing interval of the client. Messages will be sent when they've
@@ -116,11 +118,6 @@ type Config struct {
 	BeforeEnqueueOnError BeforeEnqueueErrorPolicy
 }
 
-// This constant sets the default endpoint to which client instances send
-// messages if none was explictly set.
-
-const DefaultEndpoint = "https://hosted.rudderlabs.com"
-
 // This constant sets the default flush interval used by client instances if
 // none was explicitly set.
 const DefaultInterval = 5 * time.Second
@@ -129,9 +126,55 @@ const DefaultInterval = 5 * time.Second
 // was explicitly set.
 const DefaultBatchSize = 250
 
+func validateEndpoint(raw, field string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ConfigError{
+			Reason: field + " must be a non-empty HTTP or HTTPS URL",
+			Field:  field,
+			Value:  raw,
+		}
+	}
+	if strings.ContainsAny(trimmed, "?#") {
+		return ConfigError{
+			Reason: field + " must be a valid HTTP or HTTPS URL without query parameters or fragments",
+			Field:  field,
+			Value:  raw,
+		}
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Hostname() == "" ||
+		parsed.RawQuery != "" ||
+		parsed.Fragment != "" {
+		return ConfigError{
+			Reason: field + " must be a valid HTTP or HTTPS URL without query parameters or fragments",
+			Field:  field,
+			Value:  raw,
+		}
+	}
+	return nil
+}
+
 // Verifies that fields that don't have zero-values are set to valid values,
 // returns an error describing the problem if a field was invalid.
 func (c *Config) validate() error {
+	if c.DataPlaneUrl != "" {
+		if err := validateEndpoint(c.DataPlaneUrl, "DataPlaneUrl"); err != nil {
+			return err
+		}
+	} else if c.Endpoint != "" {
+		if err := validateEndpoint(c.Endpoint, "Endpoint"); err != nil {
+			return err
+		}
+	} else {
+		return ConfigError{
+			Reason: "DataPlaneUrl must be a non-empty HTTP or HTTPS URL",
+			Field:  "DataPlaneUrl",
+			Value:  c.DataPlaneUrl,
+		}
+	}
 	if c.Interval < 0 {
 		return ConfigError{
 			Reason: "negative time intervals are not supported",
@@ -201,11 +244,9 @@ func (c *Config) validate() error {
 // their defaults and return the modified object.
 func makeConfig(c Config) Config {
 	if len(c.DataPlaneUrl) > 0 {
-		c.Endpoint = c.DataPlaneUrl
-	}
-
-	if len(c.Endpoint) == 0 && len(c.DataPlaneUrl) == 0 {
-		c.Endpoint = DefaultEndpoint
+		c.Endpoint = strings.TrimRight(strings.TrimSpace(c.DataPlaneUrl), "/")
+	} else {
+		c.Endpoint = strings.TrimRight(strings.TrimSpace(c.Endpoint), "/")
 	}
 
 	if c.Interval == 0 {

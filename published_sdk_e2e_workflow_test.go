@@ -55,11 +55,11 @@ func TestReleaseEventTagGuard(t *testing.T) {
 		name, tag, ref string
 		wantSuccess    bool
 	}{
-		{"canonical", "v4.5.6", "refs/tags/v4.5.6", true},
-		{"wrong major", "v3.5.6", "refs/tags/v3.5.6", false},
-		{"no leading v", "4.5.6", "refs/tags/4.5.6", false},
-		{"mismatched ref", "v4.5.6", "refs/tags/v4.5.7", false},
-		{"noncanonical", "v4.05.6", "refs/tags/v4.05.6", false},
+		{"canonical", "v5.0.0", "refs/tags/v5.0.0", true},
+		{"wrong major", "v4.5.6", "refs/tags/v4.5.6", false},
+		{"no leading v", "5.0.0", "refs/tags/5.0.0", false},
+		{"mismatched ref", "v5.0.0", "refs/tags/v5.0.1", false},
+		{"noncanonical", "v5.01.0", "refs/tags/v5.01.0", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			output := t.TempDir() + "/output"
@@ -105,12 +105,12 @@ func TestRetryRequiresPublishedReleaseMetadata(t *testing.T) {
 		name, tag, version, ref, metadata string
 		wantSuccess                       bool
 	}{
-		{"published", "v4.5.6", "v4.5.6", "refs/tags/v4.5.6", `{"tag_name":"v4.5.6","draft":false,"prerelease":false,"published_at":"2026-10-28T12:00:00Z"}`, true},
-		{"wrong version", "v4.5.6", "v4.5.7", "refs/tags/v4.5.6", `{"tag_name":"v4.5.6","draft":false,"prerelease":false,"published_at":"2026-10-28T12:00:00Z"}`, false},
-		{"wrong ref", "v4.5.6", "v4.5.6", "refs/tags/v4.5.7", `{"tag_name":"v4.5.6","draft":false,"prerelease":false,"published_at":"2026-10-28T12:00:00Z"}`, false},
-		{"metadata mismatch", "v4.5.6", "v4.5.6", "refs/tags/v4.5.6", `{"tag_name":"v4.5.7","draft":false,"prerelease":false,"published_at":"2026-10-28T12:00:00Z"}`, false},
-		{"draft", "v4.5.6", "v4.5.6", "refs/tags/v4.5.6", `{"tag_name":"v4.5.6","draft":true,"prerelease":false,"published_at":null}`, false},
-		{"prerelease", "v4.5.6", "v4.5.6", "refs/tags/v4.5.6", `{"tag_name":"v4.5.6","draft":false,"prerelease":true,"published_at":"2026-10-28T12:00:00Z"}`, false},
+		{"published", "v5.0.0", "v5.0.0", "refs/tags/v5.0.0", `{"tag_name":"v5.0.0","draft":false,"prerelease":false,"published_at":"2026-10-28T12:00:00Z"}`, true},
+		{"wrong version", "v5.0.0", "v5.0.1", "refs/tags/v5.0.0", `{"tag_name":"v5.0.0","draft":false,"prerelease":false,"published_at":"2026-10-28T12:00:00Z"}`, false},
+		{"wrong ref", "v5.0.0", "v5.0.0", "refs/tags/v5.0.1", `{"tag_name":"v5.0.0","draft":false,"prerelease":false,"published_at":"2026-10-28T12:00:00Z"}`, false},
+		{"metadata mismatch", "v5.0.0", "v5.0.0", "refs/tags/v5.0.0", `{"tag_name":"v5.0.1","draft":false,"prerelease":false,"published_at":"2026-10-28T12:00:00Z"}`, false},
+		{"draft", "v5.0.0", "v5.0.0", "refs/tags/v5.0.0", `{"tag_name":"v5.0.0","draft":true,"prerelease":false,"published_at":null}`, false},
+		{"prerelease", "v5.0.0", "v5.0.0", "refs/tags/v5.0.0", `{"tag_name":"v5.0.0","draft":false,"prerelease":true,"published_at":"2026-10-28T12:00:00Z"}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			output := filepath.Join(t.TempDir(), "output")

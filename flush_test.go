@@ -17,6 +17,9 @@ type flusher interface {
 
 func newFlushClient(t *testing.T, config Config) (Client, flusher) {
 	t.Helper()
+	if config.DataPlaneUrl == "" && config.Endpoint == "" {
+		config.DataPlaneUrl = DATA_PLANE_URL
+	}
 	if config.Interval == 0 {
 		// Keep the ticker out of the way so only Flush can send a partial batch.
 		config.Interval = time.Hour

@@ -7,7 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/joho/godotenv"
-	"github.com/rudderlabs/analytics-go/v4"
+	"github.com/rudderlabs/analytics-go/v5"
 )
 
 func goDotEnvVariable(key string) string {
@@ -26,7 +26,7 @@ func main() {
 	DATA_PLANE_URL := goDotEnvVariable("DATA_PLANE_URL")
 	// LOCAL_DATA_PLANE_URL := goDotEnvVariable("LOCAL_DATA_PLANE_URL")
 
-	client, _ := analytics.NewWithConfig(WRITE_KEY,
+	client, err := analytics.NewWithConfig(WRITE_KEY,
 		analytics.Config{
 			DataPlaneUrl: DATA_PLANE_URL,
 			Interval:     30 * time.Second,
@@ -34,6 +34,10 @@ func main() {
 			Verbose:      true,
 			DisableGzip:  false,
 		})
+	if err != nil {
+		fmt.Println("could not initialize analytics client:", err)
+		os.Exit(1)
+	}
 	defer client.Close()
 
 	done := time.After(2 * time.Second)
