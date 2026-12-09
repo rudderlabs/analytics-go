@@ -147,3 +147,13 @@ func TestNormalizedDataPlaneRequestURL(t *testing.T) {
 		t.Fatalf("unexpected batch URL %q", requestURL)
 	}
 }
+
+func TestDeliveryDefaults(t *testing.T) {
+	cfg := makeConfig(Config{})
+	if cfg.maxRetryDuration != 45*time.Second || cfg.maxElapsedTime != 300*time.Second {
+		t.Fatalf("unexpected foreground/elapsed budgets %v/%v", cfg.maxRetryDuration, cfg.maxElapsedTime)
+	}
+	if cap := cfg.RetryAfter(24); cap != 10*time.Second {
+		t.Fatalf("default backoff cap %v, want 10s", cap)
+	}
+}

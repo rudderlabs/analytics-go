@@ -22,8 +22,9 @@ type Callback interface {
 	// the API.
 	Success(Message)
 
-	// This method is called for every message that failed to be sent to the
-	// API and will be discarded by the client.
+	// Failure receives a DeliveryError. When Final is false the client retains
+	// the message. A later callback reports success or final failure. Use
+	// errors.As to inspect DeliveryError and the underlying APIError.
 	Failure(Message, error)
 }
 
@@ -151,7 +152,7 @@ func (q *messageQueue) flush() (msgs []message) {
 }
 
 const (
-	defMaxBatchBytes   = 512000 // ~500 KB
-	defMaxMessageBytes = 32768  // ~32 KB
-	maxHardLimitBytes = 4194304 // 4 MB
+	defMaxBatchBytes   = 512000  // ~500 KB
+	defMaxMessageBytes = 32768   // ~32 KB
+	maxHardLimitBytes  = 4194304 // 4 MB
 )
