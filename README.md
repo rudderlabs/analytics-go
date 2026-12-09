@@ -43,15 +43,10 @@ The `Server SDK E2E` workflow validates source candidates on trusted PRs and mas
 
 ## Installation
 
-You can install the Go SDK via the `go get` command.
+From your Go module's directory, run:
 
-| It is highly recommended to use a tool like Godep to avoid any issues related to the breaking API changes introduced between the major versions of the library. |
-| :-----|
-
-To install the SDK in the `GOPATH`, run the following:
-
-```go
-go get github.com/rudderlabs/analytics-go
+```bash
+go get github.com/rudderlabs/analytics-go/v4
 ```
 
 ## Using the SDK
