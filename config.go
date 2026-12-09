@@ -65,7 +65,8 @@ type Config struct {
 	// The function is called with how many times the operation has been retried
 	// and is expected to return how long the client should wait before trying
 	// again.
-	// If not set the client will fallback to use a default retry policy.
+	// The default uses jittered exponential backoff with a 100 ms base and 10 s cap.
+	// A longer Retry-After delay from the server takes precedence.
 	RetryAfter func(int) time.Duration
 
 	// A function called by the client to generate unique message identifiers.
@@ -85,6 +86,11 @@ type Config struct {
 	// This field is not exported and only exposed internally to let unit tests
 	// mock the current time.
 	maxConcurrentRequests int
+
+	// Foreground Flush wait and cumulative batch delivery budgets. Tests
+	// can use shorter durations.
+	maxRetryDuration time.Duration
+	maxElapsedTime   time.Duration
 
 	//This variable will disable checking for the cluster-info end point and
 	//split the payload at node level for multi node setup
@@ -125,6 +131,8 @@ const DefaultInterval = 5 * time.Second
 // This constant sets the default batch size used by client instances if none
 // was explicitly set.
 const DefaultBatchSize = 250
+
+const defaultMaxRetryDuration = 45 * time.Second
 
 func validateEndpoint(raw, field string) error {
 	trimmed := strings.TrimSpace(raw)
@@ -266,7 +274,15 @@ func makeConfig(c Config) Config {
 	}
 
 	if c.RetryAfter == nil {
-		c.RetryAfter = backo.NewBacko(time.Millisecond*100, 2, 1, time.Second*30).Duration
+		c.RetryAfter = backo.NewBacko(time.Millisecond*100, 2, 1, time.Second*10).Duration
+	}
+
+	if c.maxRetryDuration <= 0 {
+		c.maxRetryDuration = defaultMaxRetryDuration
+	}
+
+	if c.maxElapsedTime <= 0 {
+		c.maxElapsedTime = 300 * time.Second
 	}
 
 	if c.uid == nil {

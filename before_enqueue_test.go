@@ -342,7 +342,7 @@ func TestBeforeEnqueueMessageID(t *testing.T) {
 func TestBeforeEnqueueOversizeUsesNormalHandling(t *testing.T) {
 	for _, policy := range []BeforeEnqueueErrorPolicy{BeforeEnqueueOnErrorSend, BeforeEnqueueOnErrorDrop} {
 		r := runHook(t, Config{BeforeEnqueue: editHook(func(tr *Track) { tr.Properties["large"] = strings.Repeat("x", defMaxMessageBytes) }), BeforeEnqueueOnError: policy}, hookTrack())
-		if r.err != nil || len(r.wire) != 0 || len(r.failures) != 1 || r.failures[0] != ErrMessageTooBig {
+		if r.err != nil || len(r.wire) != 0 || len(r.failures) != 1 || !errors.Is(r.failures[0], ErrMessageTooBig) {
 			t.Fatal("normal size handling changed")
 		}
 		if hookLogCount(r.log.errors, "beforeEnqueue failed") != 0 || hookLogCount(r.log.errors, ErrMessageTooBig.Error()) != 1 {
@@ -499,7 +499,7 @@ func TestBeforeEnqueueConformance(t *testing.T) {
 				want[0]["messageId"] = "m2"
 			case "post_hook_oversize_normal_handling":
 				// Go rejects oversize through the normal queue, unlike Node's warning-and-send path.
-				if r.err != nil || len(r.wire) != 0 || len(r.failures) != 1 || r.failures[0] != ErrMessageTooBig || hookLogCount(r.log.errors, "beforeEnqueue failed") != 0 || hookLogCount(r.log.errors, ErrMessageTooBig.Error()) != 1 {
+				if r.err != nil || len(r.wire) != 0 || len(r.failures) != 1 || !errors.Is(r.failures[0], ErrMessageTooBig) || hookLogCount(r.log.errors, "beforeEnqueue failed") != 0 || hookLogCount(r.log.errors, ErrMessageTooBig.Error()) != 1 {
 					t.Fatal("normal Go size handling changed")
 				}
 				return

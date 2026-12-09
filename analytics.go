@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,11 +24,8 @@ import (
 const Version = "4.5.2" // x-release-please-version
 
 // This interface is the main API exposed by the analytics package.
-// Values that satsify this interface are returned by the client constructors
+// Values that satisfy this interface are returned by the client constructors
 // provided by the package and provide a way to send messages via the HTTP API.
-//
-// They also implement `Flush(context.Context) error`, reachable through a type
-// assertion, to send queued messages without closing the client.
 type Client interface {
 	io.Closer
 
@@ -41,10 +40,16 @@ type Client interface {
 	//	...
 	//	client.Close()
 	//
-	// The method returns an error if the message queue not be queued, which
+	// The method returns an error if the message could not be queued, which
 	// happens if the client was already closed at the time the method was
 	// called or if the message was malformed.
 	Enqueue(Message) error
+
+	// Flush sends queued messages without closing the client. It waits up to 45 seconds
+	// for delivery, or until ctx is done. If every remaining retry is scheduled
+	// at or beyond the deadline, Flush may return early. A nil result means
+	// the wait completed. Callback reports delivery outcomes.
+	Flush(context.Context) error
 }
 
 type client struct {
@@ -61,16 +66,16 @@ type client struct {
 	// The first channel is closed to signal the backend goroutine that it has
 	// to stop, then the second one is closed by the backend goroutine to signal
 	// that it has finished flushing all queued messages.
-	quit       chan struct{}
-	shutdown   chan struct{}
-	totalNodes atomic.Int64
+	quit         chan struct{}
+	shutdown     chan struct{}
+	totalNodes   atomic.Int64
+	requestSlots chan struct{}
 
-	// Flush sends a reply channel here; the backend goroutine answers with a
-	// channel closed once every send started before the request has finished.
-	flushes chan chan (<-chan struct{})
-
-	// Sends started since the last flush request. Owned by the loop goroutine.
-	inflight *sync.WaitGroup
+	// The loop snapshots pending deliveries after draining messages accepted before Flush.
+	flushes   chan chan []*delivery
+	pendingMu sync.Mutex
+	pending   map[*delivery]struct{}
+	reports   reportQueue
 
 	// This HTTP client is used to send requests to the backend, it uses the
 	// HTTP transport provided in the configuration.
@@ -97,14 +102,17 @@ func NewWithConfig(writeKey string, config Config) (cli Client, err error) {
 		return
 	}
 
+	config = makeConfig(config)
 	c := &client{
-		Config:   makeConfig(config),
-		key:      writeKey,
-		msgs:     make(chan Message, 100),
-		quit:     make(chan struct{}),
-		shutdown: make(chan struct{}),
-		flushes:  make(chan chan (<-chan struct{})),
-		http:     makeHttpClient(config.Transport),
+		Config:       config,
+		requestSlots: make(chan struct{}, config.maxConcurrentRequests),
+		key:          writeKey,
+		msgs:         make(chan Message, 100),
+		quit:         make(chan struct{}),
+		shutdown:     make(chan struct{}),
+		flushes:      make(chan chan []*delivery, 1),
+		pending:      make(map[*delivery]struct{}),
+		http:         makeHttpClient(config.Transport),
 	}
 	c.totalNodes.Store(1)
 
@@ -294,71 +302,87 @@ func (c *client) Close() (err error) {
 	return
 }
 
-// Flush sends every message whose Enqueue call returned before Flush was
-// called, including a partially filled batch, without closing the client. It
-// blocks until those sends finish, successfully or after their final retry,
-// and returns nil. Messages enqueued concurrently with Flush may or may not be
-// included.
-//
-// If ctx is done first, Flush returns ctx.Err() and the sends carry on in the
-// background. It returns ErrClosed if the client was closed before the call.
-// Flush is safe to call concurrently with Enqueue and with other Flush calls.
+// Flush sends messages accepted before the call, including partial batches.
+// It waits up to 45 seconds. It can return earlier when every remaining retry
+// is scheduled at or beyond the deadline. A nil return ends the wait. Use
+// Callback to observe delivery. Before returning nil, Flush queues any new
+// retained failure reports. The callback can run later. A caller deadline
+// returns ctx.Err() and leaves the open client responsible for outstanding messages.
 func (c *client) Flush(ctx context.Context) error {
 	select {
 	case <-c.quit:
 		return ErrClosed
 	default:
 	}
-
-	reply := make(chan (<-chan struct{}), 1)
+	deadline := time.Now().Add(c.maxRetryDuration)
+	wait, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	reply := make(chan []*delivery, 1)
+	var pending []*delivery
 	select {
 	case c.flushes <- reply:
+		select {
+		case pending = <-reply:
+		case <-c.quit:
+			return ErrClosed
+		case <-wait.Done():
+			pending = c.pendingDeliveries()
+		}
 	case <-c.quit:
 		return ErrClosed
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-wait.Done():
+		pending = c.pendingDeliveries()
 	}
-
-	// The loop answers as soon as it takes the request.
-	done := <-reply
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	for _, d := range pending {
+		d.wait(wait, deadline)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, d := range pending {
+		d.reportRetained(c)
+	}
+	return ctx.Err()
 }
 
-// Asychronously send a batched requests.
-func (c *client) sendAsync(msgs []message, wg *sync.WaitGroup, ex *executor) {
-	wg.Add(1)
-	inflight := c.inflight
-	inflight.Add(1)
+func (c *client) pendingDeliveries() []*delivery {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	pending := make([]*delivery, 0, len(c.pending))
+	for d := range c.pending {
+		pending = append(pending, d)
+	}
+	return pending
+}
 
-	if !ex.do(func() {
-		defer wg.Done()
-		defer inflight.Done()
-		defer func() {
-			// In case a bug is introduced in the send function that triggers
-			// a panic, we don't want this to ever crash the application so we
-			// catch it here and log it instead.
-			if err := recover(); err != nil {
-				c.errorf("panic - %s", err)
-			}
-		}()
-		c.send(msgs, 0)
-	}) {
+func (c *client) sendAsync(msgs []message, wg *sync.WaitGroup, ex *executor) {
+	d := newDelivery()
+	c.pendingMu.Lock()
+	c.pending[d] = struct{}{}
+	c.pendingMu.Unlock()
+	finish := func() {
+		d.finish()
+		c.pendingMu.Lock()
+		delete(c.pending, d)
+		c.pendingMu.Unlock()
 		wg.Done()
-		inflight.Done()
+	}
+
+	wg.Add(1)
+	if !ex.do(func() {
+		defer finish()
+		defer c.recoverSendPanic()
+		c.sendBatch(d, msgs)
+	}) {
 		c.errorf("sending messages failed - %s", ErrTooManyRequests)
-		c.notifyFailure(msgs, ErrTooManyRequests)
+		c.notifyFailure(msgs, newDeliveryError(DeliveryQueueFull, ErrTooManyRequests, 0, time.Time{}))
+		finish()
 	}
 }
 
 // Split based on Anonymous ID
-func (c *client) getNodePayload(msgs []message) map[int][]message {
+func (c *client) getNodePayload(msgs []message, totalNodes int) map[int][]message {
 	nodePayload := make(map[int][]message)
-	totalNodes := int(c.totalNodes.Load())
 	for _, msg := range msgs {
 		userID, err := jsonparser.GetString(msg.json, "userId")
 		if err != nil && !errors.Is(err, jsonparser.KeyPathNotFoundError) {
@@ -372,39 +396,36 @@ func (c *client) getNodePayload(msgs []message) map[int][]message {
 		}
 		rudderId := userID + ":" + anonymousID
 		hashInt := crc32.ChecksumIEEE([]byte(rudderId))
-		nodePayload[int(hashInt)%totalNodes] = append(nodePayload[int(hashInt)%totalNodes], msg)
+		node := int(hashInt) % totalNodes
+		nodePayload[node] = append(nodePayload[node], msg)
 	}
 	return nodePayload
 }
 
-/*
-In the nodepayload , we have sent the payloads till the nodeValue k,
-So we get the payloads for remaining nodes to recompuute the nodePayload
-based on the new targetNodes
-*/
-func (c *client) getRevisedMsgs(nodePayload map[int][]message, startFrom int) []message {
-	msgs := make([]message, 0)
-	for k, v := range nodePayload {
-		if k >= startFrom {
-			msgs = append(msgs, v...)
-		}
-	}
-	return msgs
-}
-
-func (c *client) setNodeCount() {
+func (c *client) setNodeCount(ctx context.Context) {
 	const attempts = 10
 	for i := 0; i < attempts; i++ {
-		if i != 0 {
-			time.Sleep(200 * time.Millisecond)
+		if ctx.Err() != nil {
+			return
 		}
-		nodeCount, err := c.clusterNodeCount()
+		if i != 0 {
+			timer := time.NewTimer(200 * time.Millisecond)
+			// Stop only when ctx ends. Background callers cancel ctx on Close; the
+			// foreground drain keeps retrying until its own deadline.
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			}
+		}
+		nodeCount, err := c.clusterNodeCount(ctx)
 		if err != nil {
 			c.errorf("fetching clusterInfo attempt #%d failed: %v", i+1, err)
 			continue
 		}
-		if nodeCount == 0 {
-			c.errorf("clusterInfo attempt #%d returned zero nodeCount, ignoring it", i+1)
+		if nodeCount <= 0 {
+			c.errorf("clusterInfo attempt #%d returned a nonpositive nodeCount, ignoring it", i+1)
 			continue
 		}
 		c.totalNodes.Store(int64(nodeCount))
@@ -412,9 +433,24 @@ func (c *client) setNodeCount() {
 	}
 }
 
-func (c *client) clusterNodeCount() (int, error) {
+// One batch can send to several nodes. Count requests across all batches,
+// including cluster discovery, and release the slot before sleeping or retrying.
+func (c *client) acquireRequestSlot(ctx context.Context) error {
+	select {
+	case c.requestSlots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *client) clusterNodeCount(ctx context.Context) (int, error) {
+	if err := c.acquireRequestSlot(ctx); err != nil {
+		return 0, err
+	}
+	defer func() { <-c.requestSlots }()
 	url := c.Endpoint + "/cluster-info"
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return 0, fmt.Errorf("creating request - %w", err)
 	}
@@ -448,73 +484,45 @@ func (c *client) getMarshalled(msgs []message) ([]byte, error) {
 	return nodeBatch, err
 }
 
-// Send batch request.
-func (c *client) send(msgs []message, retryAttempt int) {
-	const attempts = 10
-
-	ts := c.now()
-	for i := range msgs {
-		err := msgs[i].setSentAt(ts)
-		if err != nil {
-			c.errorf("%s - %v", err, msgs[i].msg)
-			c.notifyFailure([]message{msgs[i]}, err)
-		}
-	}
-
-	nodePayload := c.getNodePayload(msgs)
-	for k, b := range nodePayload {
-		for i := 0; i != attempts; i++ {
-			// Get Node Count from Client
-			totalNodes := int(c.totalNodes.Load())
-			targetNode := strconv.Itoa(k % totalNodes)
-			marshalB, err := c.getMarshalled(b)
-			if err != nil {
-				c.errorf("marshalling messages - %s", err)
-				c.notifyFailure(b, err)
-				break
-			}
-			err = c.upload(marshalB, targetNode) // change the names of errors?
-			if err == nil {
-				c.notifySuccess(b)
-				break
-			} else if err.Error() == "451" {
-				/*In case we have a scaleup/scaledown in the kubernetes nodes, We would recieve a status code of 451 from the Proxy server
-				We would then reset the node count by making a call to configure-info end point, then regenerate the payload at a node level
-				for only those nodes where we failed in sending the data and then recursively call the send function with the updated payload.
-				*/
-				const maxSleepTime = 300 * time.Second
-				sleepTimeOut := time.Duration(retryAttempt*5) * time.Second
-				if sleepTimeOut > maxSleepTime {
-					sleepTimeOut = maxSleepTime
-				}
-				if sleepTimeOut > 0 {
-					c.debugf("Retrying in %d seconds", int(sleepTimeOut.Seconds()))
-					time.Sleep(sleepTimeOut)
-				}
-				c.setNodeCount()
-				newMsgs := c.getRevisedMsgs(nodePayload, k)
-				retryAttempt += 1
-				c.send(newMsgs, retryAttempt)
-				return
-			}
-			if i == attempts-1 {
-				c.errorf("%d messages dropped because they failed to be sent after %d attempts", len(b), attempts)
-				c.notifyFailure(b, err)
-			}
-			// Wait for either a retry timeout or the client to be closed.
-			select {
-			case <-time.After(c.RetryAfter(i)):
-			case <-c.quit:
-				c.errorf("%d messages dropped because they failed to be sent and the client was closed", len(b))
-				c.notifyFailure(b, err)
-				return
-			}
-		}
+func (c *client) isClosing() bool {
+	select {
+	case <-c.quit:
+		return true
+	default:
+		return false
 	}
 }
 
-// Upload serialized batch message.
-func (c *client) upload(b []byte, targetNode string) error {
+func (c *client) backgroundAttemptContext(deadline time.Time) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	stop := make(chan struct{})
+	go func() {
+		select {
+		case <-c.quit:
+			cancel()
+		case <-stop:
+		}
+	}()
+	return ctx, func() {
+		close(stop)
+		cancel()
+	}
+}
+
+func isRetryableError(err error) bool {
+	var apiErr APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusTooManyRequests ||
+			apiErr.StatusCode == http.StatusRequestTimeout ||
+			(apiErr.StatusCode >= 500 && apiErr.StatusCode < 600)
+	}
+	return true
+}
+
+var errNodeCountChanged = errors.New("cluster node count changed")
+
+// Upload with the same routing snapshot that grouped the messages.
+func (c *client) upload(ctx context.Context, b []byte, targetNode, totalNodes int) error {
 	url := c.Endpoint + "/v1/batch"
 	var (
 		req      *http.Request
@@ -541,10 +549,12 @@ func (c *client) upload(b []byte, targetNode string) error {
 			c.errorf("gzip payload - %s", err)
 			return err
 		}
-		req, reqError = http.NewRequest("POST", url, payload)
-		req.Header.Add("Content-Encoding", "gzip")
+		req, reqError = http.NewRequestWithContext(ctx, "POST", url, payload)
+		if reqError == nil {
+			req.Header.Add("Content-Encoding", "gzip")
+		}
 	} else {
-		req, reqError = http.NewRequest("POST", url, bytes.NewReader(b))
+		req, reqError = http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(b))
 	}
 
 	if reqError != nil {
@@ -556,8 +566,8 @@ func (c *client) upload(b []byte, targetNode string) error {
 	req.Header.Add("Content-Type", "application/json")
 	req.Header.Add("Content-Length", strconv.Itoa(len(b)))
 	if !c.NoProxySupport {
-		req.Header.Add("RS-targetNode", targetNode)
-		req.Header.Add("RS-nodeCount", strconv.Itoa(int(c.totalNodes.Load())))
+		req.Header.Add("RS-targetNode", strconv.Itoa(targetNode))
+		req.Header.Add("RS-nodeCount", strconv.Itoa(totalNodes))
 		req.Header.Add("RS-userAgent", "serverSDK")
 	}
 	req.SetBasicAuth(c.key, "")
@@ -580,22 +590,83 @@ func (c *client) report(res *http.Response) (err error) {
 		return
 	}
 
-	if res.StatusCode == 451 {
-		return errors.New(strconv.Itoa(res.StatusCode))
+	statusText := resolveStatusText(res.StatusCode, res.Status)
+	const maxDiagnosticBytes = 64 << 10
+	body, err = io.ReadAll(io.LimitReader(res.Body, maxDiagnosticBytes))
+	reason := extractServerReason(body)
+	apiErr := APIError{
+		StatusCode: res.StatusCode,
+		StatusText: statusText,
+		Reason:     reason,
+		ReadErr:    err,
+		RetryAfter: parseRetryAfter(res.Header.Get("Retry-After")),
 	}
-
-	if body, err = io.ReadAll(res.Body); err != nil {
-		c.errorf("response %d %s - %s", res.StatusCode, res.Status, err)
-		return
+	if err != nil {
+		c.errorf("response %d %s - %s", res.StatusCode, statusText, err)
+	} else {
+		c.logf("response %d %s – %s", res.StatusCode, statusText, string(body))
 	}
+	return apiErr
+}
 
-	c.logf("response %d %s – %s", res.StatusCode, res.Status, string(body))
-	return fmt.Errorf("%d %s", res.StatusCode, res.Status)
+func parseRetryAfter(header string) time.Duration {
+	value := strings.TrimSpace(header)
+	if value == "" || strings.Trim(value, "0123456789") != "" {
+		return 0
+	}
+	seconds, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || seconds > math.MaxInt64/int64(time.Second) {
+		// A valid delay larger than a Duration exceeds the batch's lifetime.
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func resolveStatusText(statusCode int, rawStatus string) string {
+	statusText := strings.TrimSpace(rawStatus)
+	prefix := strconv.Itoa(statusCode)
+	if strings.HasPrefix(statusText, prefix) {
+		statusText = strings.TrimSpace(strings.TrimPrefix(statusText, prefix))
+	}
+	if statusText != "" {
+		return statusText
+	}
+	return http.StatusText(statusCode)
+}
+
+func extractServerReason(body []byte) string {
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" {
+		return ""
+	}
+	var parsed map[string]interface{}
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+		for _, key := range []string{"error", "message", "detail", "reason"} {
+			val, ok := parsed[key]
+			if !ok || val == nil {
+				continue
+			}
+			if str, ok := val.(string); ok {
+				if s := strings.TrimSpace(str); s != "" {
+					return s
+				}
+			} else if nested, ok := val.(map[string]interface{}); ok {
+				if msg, ok := nested["message"].(string); ok {
+					if s := strings.TrimSpace(msg); s != "" {
+						return s
+					}
+				}
+			}
+		}
+	}
+	return trimmed
 }
 
 // Batch loop.
 func (c *client) loop() {
 	defer close(c.shutdown)
+	// Join the callback worker after the delivery workers finish queuing reports.
+	defer c.reports.worker.Wait()
 
 	wg := &sync.WaitGroup{}
 	defer wg.Wait()
@@ -610,11 +681,6 @@ func (c *client) loop() {
 		maxBatchSize:  c.BatchSize,
 		maxBatchBytes: c.maxBatchBytes(),
 	}
-
-	c.inflight = &sync.WaitGroup{}
-	// Closed once all sends before the latest flush request have finished.
-	flushed := make(chan struct{})
-	close(flushed)
 
 	for {
 		select {
@@ -633,17 +699,7 @@ func (c *client) loop() {
 			}
 			c.flush(&mq, wg, ex)
 
-			// Chain to the previous flush so this one also covers sends that
-			// started before it and are still running.
-			sends, prev, done := c.inflight, flushed, make(chan struct{})
-			go func() {
-				sends.Wait()
-				<-prev
-				close(done)
-			}()
-			c.inflight = &sync.WaitGroup{}
-			flushed = done
-			reply <- done
+			reply <- c.pendingDeliveries()
 
 		case <-c.quit:
 			c.debugf("exit requested – draining messages")
@@ -668,7 +724,11 @@ func (c *client) push(q *messageQueue, m Message, wg *sync.WaitGroup, ex *execut
 
 	if msg, err = makeMessage(m, c.MaxMessageBytes); err != nil {
 		c.errorf("%s - %v", err, m)
-		c.notifyFailure([]message{{m, nil}}, err)
+		kind := DeliveryTerminal
+		if errors.Is(err, ErrMessageTooBig) {
+			kind = DeliveryPayloadTooLarge
+		}
+		c.notifyFailure([]message{{m, nil}}, newDeliveryError(kind, err, 0, time.Time{}))
 		return
 	}
 
@@ -706,10 +766,20 @@ func (c *client) maxBatchBytes() int {
 	return c.MaxBatchBytes - len(b)
 }
 
+// A panic in application code must not stop sibling callbacks or delivery.
+func (c *client) recoverSendPanic() {
+	if v := recover(); v != nil {
+		c.errorf("panic - %v", v)
+	}
+}
+
 func (c *client) notifySuccess(msgs []message) {
 	if c.Callback != nil {
 		for _, m := range msgs {
-			c.Callback.Success(m.msg)
+			func() {
+				defer c.recoverSendPanic()
+				c.Callback.Success(m.msg)
+			}()
 		}
 	}
 }
@@ -717,7 +787,10 @@ func (c *client) notifySuccess(msgs []message) {
 func (c *client) notifyFailure(msgs []message, err error) {
 	if c.Callback != nil {
 		for _, m := range msgs {
-			c.Callback.Failure(m.msg, err)
+			func() {
+				defer c.recoverSendPanic()
+				c.Callback.Failure(m.msg, err)
+			}()
 		}
 	}
 }
