@@ -3,6 +3,8 @@ name: Compare Go SDK majors
 on:
   pull_request:
     branches: [v5.0.0]
+    # After a push, remove and reapply run-sdk-e2e to compare the new merge commit.
+    # Rerunning the old job would submit a stale commit.
     types: [labeled]
 
 permissions: {}
@@ -53,7 +55,7 @@ jobs:
           repositories: rudder-sdk-e2e-tests
           permission-actions: write
       - name: Validate the selected Go major
-        uses: rudderlabs/github-action-sdk-e2e@847252dc1407ba09f1ed1e402d55bd971e388fb5 # SDK-7450 draft, repin before enabling
+        uses: rudderlabs/github-action-sdk-e2e@b82f24c994dcf70954ce3f30df84d01700caf1f8 # SDK-7450 draft, repin after #24 lands and before merging
         with:
           token: ${{ steps.token.outputs.token }}
           lane: ${{ matrix.lane }}

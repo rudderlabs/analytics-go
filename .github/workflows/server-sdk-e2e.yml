@@ -48,7 +48,7 @@ jobs:
           repositories: rudder-sdk-e2e-tests
           permission-actions: write
       - name: Validate the candidate through the shared harness
-        uses: rudderlabs/github-action-sdk-e2e@847252dc1407ba09f1ed1e402d55bd971e388fb5 # SDK-7450 draft, repin before enabling
+        uses: rudderlabs/github-action-sdk-e2e@b82f24c994dcf70954ce3f30df84d01700caf1f8 # SDK-7450 draft, repin after #24 lands and before merging
         with:
           token: ${{ steps.token.outputs.token }}
           lane: ${{ steps.target.outputs.lane }}
