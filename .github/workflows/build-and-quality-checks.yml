@@ -13,6 +13,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         go: ${{ github.event_name == 'push' && fromJSON('["go.mod"]') || fromJSON('["1.19", "go.mod", "stable"]') }}
 
@@ -37,6 +38,9 @@ jobs:
       - name: Build Go
         run: go build -v ./...
 
+      - name: Validate sample app
+        run: go build -v -o "$RUNNER_TEMP/analytics-go-example" ./example
+
       # Coverage of the SDK package only: Go 1.22+ also lists packages without tests (cmd/cli, example) at 0%,
       # which would make the totals differ between matrix versions.
       - name: Test Go
@@ -59,6 +63,9 @@ jobs:
         with:
           name: coverage-report
           path: coverage.out
+
+      - name: Enforce coverage minimum
+        run: make check-coverage
 
       # Fork PRs do not receive SONAR_TOKEN. Keep scan failures advisory.
       - name: SonarQube Scan
