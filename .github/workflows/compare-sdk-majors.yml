@@ -1,0 +1,64 @@
+name: Compare Go SDK majors
+
+on:
+  pull_request:
+    branches: [v5.0.0]
+    # After a push, remove and reapply run-sdk-e2e to compare the new merge commit.
+    # Rerunning the old job would submit a stale commit.
+    types: [labeled]
+
+permissions: {}
+
+# Keep disabled until both lanes pass hosted validation and the action pin is reviewed.
+# A separate workflow keeps label events out of the release candidate gate.
+jobs:
+  compare:
+    name: Go SDK E2E (${{ matrix.lane }})
+    if: >-
+      vars.GO_MAJOR_E2E_ENABLED == 'true' &&
+      github.event.repository.default_branch == 'master' &&
+      github.event.label.name == 'run-sdk-e2e' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      github.actor != 'dependabot[bot]'
+    strategy:
+      # Each central run must finish cleanup even if its sibling fails.
+      fail-fast: false
+      matrix:
+        lane: [current, next]
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        with:
+          egress-policy: audit
+      - name: Resolve the released major from the current default branch
+        if: matrix.lane == 'current'
+        id: baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/master" --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      # Do not check out or execute PR code in this credential-bearing job.
+      - name: Create a central validation token
+        id: token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_PRIVATE_KEY }}
+          owner: rudderlabs
+          repositories: rudder-sdk-e2e-tests
+          permission-actions: write
+      - name: Validate the selected Go major
+        uses: rudderlabs/github-action-sdk-e2e@b82f24c994dcf70954ce3f30df84d01700caf1f8 # SDK-7450 draft, repin after #24 lands and before merging
+        with:
+          token: ${{ steps.token.outputs.token }}
+          lane: ${{ matrix.lane }}
+          sdk-major: ${{ matrix.lane == 'next' && '5' || '4' }}
+          baseline-sha: ${{ steps.baseline.outputs.sha }}
+          suite: full
