@@ -26,7 +26,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         name: Checkout source code
         with:
-          fetch-depth: ${{ matrix.go == 'go.mod' && '0' || '1' }} # SonarCloud uses the full Git history
           persist-credentials: false
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -67,13 +66,34 @@ jobs:
       - name: Enforce coverage minimum
         run: make check-coverage
 
-      # Fork PRs do not receive SONAR_TOKEN. Keep scan failures advisory.
+  # A separate job that is not a required check, so a SonarCloud outage does not block merging.
+  sonarcloud:
+    name: SonarCloud analysis
+    needs: build
+    # Fork PRs do not receive SONAR_TOKEN, so they skip the scan.
+    if: >-
+      github.event.action != 'edited' &&
+      (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        name: Checkout source code
+        with:
+          fetch-depth: 0 # SonarCloud uses the full Git history
+          persist-credentials: false
+
+      - name: Download coverage report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-report
+
       - name: SonarQube Scan
-        if: >-
-          matrix.go == 'go.mod' &&
-          github.event.action != 'edited' &&
-          (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
-        continue-on-error: true
         uses: SonarSource/sonarqube-scan-action@d209202bc7d53ff1cc128f7f907dac145c9d6ae9 # v8.3.0
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
