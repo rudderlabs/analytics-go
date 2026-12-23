@@ -410,7 +410,9 @@ func (c *client) getNodePayload(msgs []message) map[int][]message {
 		}
 		rudderId := userID + ":" + anonymousID
 		hashInt := crc32.ChecksumIEEE([]byte(rudderId))
-		nodePayload[int(hashInt)%totalNodes] = append(nodePayload[int(hashInt)%totalNodes], msg)
+		// int64, because int(hashInt) can be negative on 32-bit builds
+		node := int(int64(hashInt) % int64(totalNodes))
+		nodePayload[node] = append(nodePayload[node], msg)
 	}
 	return nodePayload
 }
