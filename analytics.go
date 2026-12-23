@@ -127,39 +127,28 @@ func makeHttpClient(transport http.RoundTripper) http.Client {
 	return httpClient
 }
 
-// makeAnonymousId also returns the ID it generated, if any.
-func makeAnonymousId(anonymousId string) (id, generatedId string) {
-	if anonymousId == "" {
-		id = uid()
-		return id, id
-	}
-	return anonymousId, ""
-}
-
-// The server orders events by anonymousId, falling back to userId. A random
-// anonymousId next to a userId would break that user's event order. Keep it for
-// a blank userId, because the server rejects the batch if both IDs are blank.
-func dropGeneratedAnonymousId(msg Message, generatedId string) Message {
-	drop := func(anonymousId *string, userId string) {
-		if *anonymousId == generatedId && strings.TrimSpace(userId) != "" {
-			*anonymousId = ""
+// addAnonymousId adds a random anonymousId only if both IDs are blank. The
+// server orders events by anonymousId, falling back to userId, so a random one
+// next to a userId would break that user's event order.
+func addAnonymousId(msg Message) Message {
+	add := func(anonymousId *string, userId string) {
+		// The server also treats an ID with only spaces as missing.
+		if strings.TrimSpace(*anonymousId) == "" && strings.TrimSpace(userId) == "" {
+			*anonymousId = uid()
 		}
 	}
 	switch m := msg.(type) {
 	case Group:
-		drop(&m.AnonymousId, m.UserId)
-		return m
-	case Identify:
-		drop(&m.AnonymousId, m.UserId)
+		add(&m.AnonymousId, m.UserId)
 		return m
 	case Page:
-		drop(&m.AnonymousId, m.UserId)
+		add(&m.AnonymousId, m.UserId)
 		return m
 	case Screen:
-		drop(&m.AnonymousId, m.UserId)
+		add(&m.AnonymousId, m.UserId)
 		return m
 	case Track:
-		drop(&m.AnonymousId, m.UserId)
+		add(&m.AnonymousId, m.UserId)
 		return m
 	}
 	return msg
@@ -222,7 +211,6 @@ func (c *client) Enqueue(msg Message) (err error) {
 
 	id := c.uid()
 	ts := c.now()
-	var generatedId string
 
 	switch m := msg.(type) {
 	case Alias:
@@ -239,7 +227,6 @@ func (c *client) Enqueue(msg Message) (err error) {
 		m.MessageId = makeMessageId(m.MessageId, id)
 		m.OriginalTimestamp = makeTimestamp(m.OriginalTimestamp, ts)
 		m.SentAt = m.OriginalTimestamp
-		m.AnonymousId, generatedId = makeAnonymousId(m.AnonymousId)
 		m.Context = c.makeContext(m.Context)
 		m.Channel = "server"
 		msg = m
@@ -258,7 +245,6 @@ func (c *client) Enqueue(msg Message) (err error) {
 		m.MessageId = makeMessageId(m.MessageId, id)
 		m.OriginalTimestamp = makeTimestamp(m.OriginalTimestamp, ts)
 		m.SentAt = m.OriginalTimestamp
-		m.AnonymousId, generatedId = makeAnonymousId(m.AnonymousId)
 		m.Context = c.makeContext(m.Context)
 		m.Channel = "server"
 		msg = m
@@ -268,7 +254,6 @@ func (c *client) Enqueue(msg Message) (err error) {
 		m.MessageId = makeMessageId(m.MessageId, id)
 		m.OriginalTimestamp = makeTimestamp(m.OriginalTimestamp, ts)
 		m.SentAt = m.OriginalTimestamp
-		m.AnonymousId, generatedId = makeAnonymousId(m.AnonymousId)
 		m.Context = c.makeContext(m.Context)
 		m.Channel = "server"
 		msg = m
@@ -278,7 +263,6 @@ func (c *client) Enqueue(msg Message) (err error) {
 		m.MessageId = makeMessageId(m.MessageId, id)
 		m.OriginalTimestamp = makeTimestamp(m.OriginalTimestamp, ts)
 		m.SentAt = m.OriginalTimestamp
-		m.AnonymousId, generatedId = makeAnonymousId(m.AnonymousId)
 		m.Context = c.makeContext(m.Context)
 		m.Channel = "server"
 		msg = m
@@ -299,10 +283,7 @@ func (c *client) Enqueue(msg Message) (err error) {
 			return
 		}
 	}
-	// After the hook, which can use the generated ID or change the userId.
-	if generatedId != "" {
-		msg = dropGeneratedAnonymousId(msg, generatedId)
-	}
+	msg = addAnonymousId(msg)
 
 	defer func() {
 		// When the `msgs` channel is closed writing to it will trigger a panic.

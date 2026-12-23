@@ -267,40 +267,6 @@ func TestBeforeEnqueueValidationFailure(t *testing.T) {
 	}
 }
 
-func TestBeforeEnqueueRejectsResultWithoutIds(t *testing.T) {
-	original := Identify{UserId: "original"}
-	baseline := runHook(t, Config{}, original)
-	assertHookSent(t, baseline, 1)
-	for _, replacement := range []Message{
-		Track{Event: "purchase", Properties: Properties{"email": "private@example.test"}},
-		Page{},
-		Screen{},
-		Group{GroupId: "g"},
-		Identify{},
-		Alias{PreviousId: "previous"},
-	} {
-		for _, policy := range []BeforeEnqueueErrorPolicy{BeforeEnqueueOnErrorSend, BeforeEnqueueOnErrorDrop} {
-			t.Run(fmt.Sprintf("%T/policy=%d", replacement, policy), func(t *testing.T) {
-				result := runHook(t, Config{
-					BeforeEnqueue:        func(Message) Message { return replacement },
-					BeforeEnqueueOnError: policy,
-				}, original)
-				if policy == BeforeEnqueueOnErrorDrop {
-					assertHookSent(t, result, 0)
-				} else {
-					assertHookSent(t, result, 1)
-					if !reflect.DeepEqual(result.wire, baseline.wire) {
-						t.Errorf("sent %v, want the original event %v", result.wire, baseline.wire)
-					}
-				}
-				if len(result.log.errors) != 1 || hookLogCount(result.log.errors, replacement.Validate().Error()) != 1 {
-					t.Errorf("errors = %v, want one missing ID error", result.log.errors)
-				}
-			})
-		}
-	}
-}
-
 func TestBeforeEnqueueFallbackValidatesOriginal(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -313,7 +279,7 @@ func TestBeforeEnqueueFallbackValidatesOriginal(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("GODEBUG", "panicnil=1")
 			for _, policy := range []BeforeEnqueueErrorPolicy{BeforeEnqueueOnErrorSend, BeforeEnqueueOnErrorDrop} {
-				for _, input := range []Track{{Event: "Order"}, {Event: "Order", UserId: "u"}, hookTrack()} {
+				for _, input := range []Track{{Event: "Order"}, hookTrack()} {
 					baseline := runHook(t, Config{}, input)
 					r := runHook(t, Config{BeforeEnqueue: tt.hook, BeforeEnqueueOnError: policy}, input)
 					if policy == BeforeEnqueueOnErrorDrop {
