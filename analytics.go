@@ -126,12 +126,13 @@ func makeHttpClient(transport http.RoundTripper) http.Client {
 	return httpClient
 }
 
-func makeAnonymousId(anonymousId string) string {
-	if anonymousId == "" {
+// The server orders events by anonymousId, falling back to userId. A random
+// anonymousId next to a userId would break that user's event order.
+func makeAnonymousId(anonymousId, userId string) string {
+	if anonymousId == "" && userId == "" {
 		return uid()
-	} else {
-		return anonymousId
 	}
+	return anonymousId
 }
 
 func dereferenceMessage(msg Message) Message {
@@ -207,7 +208,6 @@ func (c *client) Enqueue(msg Message) (err error) {
 		m.MessageId = makeMessageId(m.MessageId, id)
 		m.OriginalTimestamp = makeTimestamp(m.OriginalTimestamp, ts)
 		m.SentAt = m.OriginalTimestamp
-		m.AnonymousId = makeAnonymousId(m.AnonymousId)
 		m.Context = c.makeContext(m.Context)
 		m.Channel = "server"
 		msg = m
@@ -226,7 +226,6 @@ func (c *client) Enqueue(msg Message) (err error) {
 		m.MessageId = makeMessageId(m.MessageId, id)
 		m.OriginalTimestamp = makeTimestamp(m.OriginalTimestamp, ts)
 		m.SentAt = m.OriginalTimestamp
-		m.AnonymousId = makeAnonymousId(m.AnonymousId)
 		m.Context = c.makeContext(m.Context)
 		m.Channel = "server"
 		msg = m
@@ -236,7 +235,6 @@ func (c *client) Enqueue(msg Message) (err error) {
 		m.MessageId = makeMessageId(m.MessageId, id)
 		m.OriginalTimestamp = makeTimestamp(m.OriginalTimestamp, ts)
 		m.SentAt = m.OriginalTimestamp
-		m.AnonymousId = makeAnonymousId(m.AnonymousId)
 		m.Context = c.makeContext(m.Context)
 		m.Channel = "server"
 		msg = m
@@ -246,7 +244,6 @@ func (c *client) Enqueue(msg Message) (err error) {
 		m.MessageId = makeMessageId(m.MessageId, id)
 		m.OriginalTimestamp = makeTimestamp(m.OriginalTimestamp, ts)
 		m.SentAt = m.OriginalTimestamp
-		m.AnonymousId = makeAnonymousId(m.AnonymousId)
 		m.Context = c.makeContext(m.Context)
 		m.Channel = "server"
 		msg = m

@@ -59,19 +59,29 @@ func (c *client) runBeforeEnqueue(msg Message) (out Message, err error) {
 	// The public Message signature excludes primitive results at compile time.
 	// Custom Message implementations cannot be sent by the SDK.
 	var msgType string
-	switch out.(type) {
+	// Only the final event shows whether both IDs are missing. Without an ID,
+	// validation would fail and the original event would be sent.
+	switch m := out.(type) {
 	case Alias:
 		msgType = "alias"
 	case Group:
 		msgType = "group"
+		m.AnonymousId = makeAnonymousId(m.AnonymousId, m.UserId)
+		out = m
 	case Identify:
 		msgType = "identify"
 	case Page:
 		msgType = "page"
+		m.AnonymousId = makeAnonymousId(m.AnonymousId, m.UserId)
+		out = m
 	case Screen:
 		msgType = "screen"
+		m.AnonymousId = makeAnonymousId(m.AnonymousId, m.UserId)
+		out = m
 	case Track:
 		msgType = "track"
+		m.AnonymousId = makeAnonymousId(m.AnonymousId, m.UserId)
+		out = m
 	default:
 		err = fmt.Errorf("beforeEnqueue must return an SDK message or nil, got %T", out)
 		completed = true
