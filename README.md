@@ -181,7 +181,7 @@ Hooks run once per event, including across retries, and must be safe for concurr
 
 ## Sending events
 
-Set `UserId`, `AnonymousId` or both on every identify, track, page, screen and group event. If you set only `UserId`, the SDK sends the event without an `anonymousId`. Earlier versions added a new random one to each track, page, screen and group event. If a destination needs an `anonymousId`, set `AnonymousId` to a value that stays the same for that user.
+Set `UserId`, `AnonymousId` or both on every identify, track, page, screen and group event. If you set only a non-blank `UserId`, the SDK sends the event without an `anonymousId`. Earlier versions added a new random one to each track, page, screen and group event. If a destination needs an `anonymousId`, set `AnonymousId` to a value that stays the same for that user.
 
 Refer to the [RudderStack Go SDK documentation](https://www.rudderstack.com/docs/sources/event-streams/sdks/rudderstack-go-sdk/) for more information on the supported event types.
 
