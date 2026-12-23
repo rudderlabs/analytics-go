@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/grafana/jsonparser"
 )
@@ -127,13 +128,25 @@ func makeHttpClient(transport http.RoundTripper) http.Client {
 	return httpClient
 }
 
+// isBlankId matches the gateway, which removes spaces and invisible characters
+// from IDs and rejects the whole batch if an event has neither ID left.
+func isBlankId(id string) bool {
+	// Invisible characters that unicode.IsPrint reports as printable.
+	const invisible = "\u034F\u115F\u1160\u17B4\u17B5\u2800\u3164\uFFA0"
+	for _, r := range id {
+		if r != ' ' && unicode.IsPrint(r) && !strings.ContainsRune(invisible, r) {
+			return false
+		}
+	}
+	return true
+}
+
 // addAnonymousId adds a random anonymousId only if both IDs are blank. The
 // server orders events by anonymousId, falling back to userId, so a random one
 // next to a userId would break that user's event order.
 func addAnonymousId(msg Message) Message {
 	add := func(anonymousId *string, userId string) {
-		// The server also treats an ID with only spaces as missing.
-		if strings.TrimSpace(*anonymousId) == "" && strings.TrimSpace(userId) == "" {
+		if isBlankId(*anonymousId) && isBlankId(userId) {
 			*anonymousId = uid()
 		}
 	}
