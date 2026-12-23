@@ -379,8 +379,7 @@ func (c *client) getNodePayload(msgs []message) map[int][]message {
 	return nodePayload
 }
 
-// Collects the messages of the nodes that are still in the nodePayload, to
-// regroup them for the new node count.
+// Collects the messages of the nodes that are still in the nodePayload.
 func (c *client) getRevisedMsgs(nodePayload map[int][]message) []message {
 	msgs := make([]message, 0)
 	for _, v := range nodePayload {
@@ -497,13 +496,16 @@ func (c *client) send(msgs []message, retryAttempt int) {
 			if i == attempts-1 {
 				c.errorf("%d messages dropped because they failed to be sent after %d attempts", len(b), attempts)
 				c.notifyFailure(b, err)
+				break
 			}
 			// Wait for either a retry timeout or the client to be closed.
 			select {
 			case <-time.After(c.RetryAfter(i)):
 			case <-c.quit:
-				c.errorf("%d messages dropped because they failed to be sent and the client was closed", len(b))
-				c.notifyFailure(b, err)
+				// The nodes not tried yet are dropped too.
+				dropped := c.getRevisedMsgs(nodePayload)
+				c.errorf("%d messages dropped because they failed to be sent and the client was closed", len(dropped))
+				c.notifyFailure(dropped, err)
 				return
 			}
 		}

@@ -102,3 +102,69 @@ func testNodeCountChangeMidBatch(t *testing.T, oldNodes, newNodes, messages int)
 		}
 	}
 }
+
+func TestCloseDuringRetryReportsEachFailureOnce(t *testing.T) {
+	const messages = 30
+	for name, attempts := range map[string]int{"after the first attempt": 1, "after the last attempt": 10} {
+		t.Run(name, func(t *testing.T) {
+			uploads := make(chan struct{}, 100)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusInternalServerError)
+				uploads <- struct{}{}
+			}))
+			defer server.Close()
+
+			var mu sync.Mutex
+			failed := map[string]int{}
+			cli, err := NewWithConfig(WRITE_KEY, Config{
+				DataPlaneUrl: server.URL,
+				Interval:     time.Hour,
+				BatchSize:    messages,
+				Logger:       testLogger{t.Logf, t.Logf},
+				// Only Close can end the wait after the given attempt.
+				RetryAfter: func(i int) time.Duration {
+					if i == attempts-1 {
+						return time.Hour
+					}
+					return 0
+				},
+				Callback: testCallback{
+					failure: func(m Message, _ error) {
+						mu.Lock()
+						defer mu.Unlock()
+						failed[m.(Track).MessageId]++
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cli.(*client).totalNodes.Store(3)
+
+			for i := 0; i < messages; i++ {
+				id := strconv.Itoa(i)
+				if err := cli.Enqueue(Track{MessageId: id, UserId: "user-" + id, AnonymousId: "anon-" + id, Event: "E"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := 0; i < attempts; i++ {
+				select {
+				case <-uploads:
+				case <-time.After(10 * time.Second):
+					t.Fatalf("timed out waiting for upload %d", i+1)
+				}
+			}
+			if err := cli.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			for i := 0; i < messages; i++ {
+				if id := strconv.Itoa(i); failed[id] != 1 {
+					t.Errorf("message %s: reported failed %d times, want 1", id, failed[id])
+				}
+			}
+		})
+	}
+}
