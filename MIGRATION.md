@@ -111,3 +111,9 @@ Custom implementations of `analytics.Client`, including mocks, must implement `F
 `client.Flush(ctx)` starts or joins delivery of messages accepted before the call. One 45-second deadline covers all batches. Active requests and batches ready to send keep Flush waiting. If all remaining retries are scheduled at or beyond the deadline, Flush may return early. A caller cancellation returns `ctx.Err()`. Calling Flush on a closed client returns `analytics.ErrClosed`.
 
 A nil result means the foreground wait finished. Observe `Success` to confirm acceptance. When Flush releases a retained batch with a newly failed attempt, it queues a `Failure` report with the latest cause and `Final == false` before returning nil. The client runs queued callbacks in order across batches. If an earlier callback is still running, the new callback can start after Flush returns. A retained message’s final callback follows its non-final reports. Background delivery continues while the client remains open.
+
+## 5. Set `AnonymousId` yourself if you need it with a `UserId`
+
+Up to v4.5.2, the SDK added a new random `anonymousId` to every track, page, screen and group event that had only a `UserId`. RudderStack orders events by `anonymousId`, so that user's events could arrive out of order.
+
+In v5, the SDK sends these events without an `anonymousId`, and RudderStack orders them by `userId` instead. If a destination or a warehouse query needs an `anonymousId`, set `AnonymousId` to a value that stays the same for that user.

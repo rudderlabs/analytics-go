@@ -172,7 +172,7 @@ client, _ := analytics.NewWithConfig(WRITE_KEY,
 		})
 ```
 
-The hook receives a deep copy of the enriched event before validation, so it can fix an invalid call. It may change the message type, IDs, properties, traits and timestamps. The SDK restores `channel` and `context.library`, logging one warning through `Logger.Logf` if either changed. A changed `messageId` is kept; an empty one is restored silently. `SentAt` equals `OriginalTimestamp` in the hook and is overwritten at send time.
+The hook receives a deep copy of the enriched event before validation, so it can fix an invalid call. It may change the message type, IDs, properties, traits and timestamps. If a track, page, screen or group event has neither a `UserId` nor an `AnonymousId` after the hook, the SDK adds a random `anonymousId`. The SDK restores `channel` and `context.library`, logging one warning through `Logger.Logf` if either changed. A changed `messageId` is kept; an empty one is restored silently. `SentAt` equals `OriginalTimestamp` in the hook and is overwritten at send time.
 
 Return `nil` (including a typed nil SDK message pointer) to drop the event with one debug log and no delivery callbacks. Panics, unsupported message results and normal validation or serialization failures are logged with their original error text. `BeforeEnqueueOnError` defaults to validating and sending the untouched original; `BeforeEnqueueOnErrorDrop` drops it. Hook errors do not call `Callback.Failure`; errors validating the original surface normally from `Enqueue`.
 
@@ -181,6 +181,8 @@ Oversized results use Go's existing size handling: they are rejected by the queu
 Hooks run once per event, including across retries, and must be safe for concurrent calls. Go's typed hook signature prevents non-function configuration; custom `Message` implementations that are not SDK messages are rejected. Inputs must be acyclic; values in application structs' unexported fields stay shared. Results are not defensively copied or JSON round-tripped.
 
 ## Sending events
+
+Set `UserId`, `AnonymousId` or both on every identify, track, page, screen and group event. If you set only `UserId`, the SDK sends the event without an `anonymousId`. Earlier versions added a new random one to each track, page, screen and group event. If a destination needs an `anonymousId`, set `AnonymousId` to a value that stays the same for that user.
 
 Refer to the [RudderStack Go SDK documentation](https://www.rudderstack.com/docs/sources/event-streams/sdks/rudderstack-go-sdk/) for more information on the supported event types.
 
