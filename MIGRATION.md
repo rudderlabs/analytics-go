@@ -117,3 +117,5 @@ A nil result means the foreground wait finished. Observe `Success` to confirm ac
 Up to v4.5.2, the SDK added a new random `anonymousId` to every track, page, screen and group event that had only a `UserId`. The server uses `anonymousId` to keep a user's events in order, so these events could be processed out of order.
 
 In v5, the SDK sends these events without an `anonymousId`, and the server uses the `userId` instead. If a destination or a warehouse query needs an `anonymousId`, set `AnonymousId` to a value that stays the same for that user.
+
+`BeforeEnqueue` hooks no longer see a generated `AnonymousId`. The SDK adds a random one after the hook, and only if both IDs are missing.

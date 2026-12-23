@@ -172,7 +172,7 @@ client, _ := analytics.NewWithConfig(WRITE_KEY,
 		})
 ```
 
-The hook receives a deep copy of the enriched event before validation, so it can fix an invalid call. It may change the message type, IDs, properties, traits and timestamps. If a track, page, screen or group event has no `AnonymousId`, the hook gets a random one. After the hook, the SDK removes it if the event has a `UserId`. The SDK restores `channel` and `context.library`, logging one warning through `Logger.Logf` if either changed. A changed `messageId` is kept; an empty one is restored silently. `SentAt` equals `OriginalTimestamp` in the hook and is overwritten at send time.
+The hook receives a deep copy of the enriched event before validation, so it can fix an invalid call. It may change the message type, IDs, properties, traits and timestamps. If a track, page, screen or group event has neither a `UserId` nor an `AnonymousId` after the hook, the SDK adds a random `anonymousId`. The SDK restores `channel` and `context.library`, logging one warning through `Logger.Logf` if either changed. A changed `messageId` is kept; an empty one is restored silently. `SentAt` equals `OriginalTimestamp` in the hook and is overwritten at send time.
 
 Return `nil` (including a typed nil SDK message pointer) to drop the event with one debug log and no delivery callbacks. Panics, unsupported message results and normal validation or serialization failures are logged with their original error text. `BeforeEnqueueOnError` defaults to validating and sending the untouched original; `BeforeEnqueueOnErrorDrop` drops it. Hook errors do not call `Callback.Failure`; errors validating the original surface normally from `Enqueue`.
 
