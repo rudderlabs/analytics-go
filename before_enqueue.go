@@ -77,6 +77,9 @@ func (c *client) runBeforeEnqueue(msg Message) (out Message, err error) {
 		completed = true
 		return nil, err
 	}
+	// Before validation: if the hook removed the IDs, a validation error would
+	// send the original event with them.
+	out = addAnonymousId(out)
 	if err = c.validateBeforeEnqueue(out, true); err != nil {
 		completed = true
 		return nil, err

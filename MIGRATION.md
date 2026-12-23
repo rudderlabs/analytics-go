@@ -111,3 +111,13 @@ Custom implementations of `analytics.Client`, including mocks, must implement `F
 `client.Flush(ctx)` starts or joins delivery of messages accepted before the call. One 45-second deadline covers all batches. Active requests and batches ready to send keep Flush waiting. If all remaining retries are scheduled at or beyond the deadline, Flush may return early. A caller cancellation returns `ctx.Err()`. Calling Flush on a closed client returns `analytics.ErrClosed`.
 
 A nil result means the foreground wait finished. Observe `Success` to confirm acceptance. When Flush releases a retained batch with a newly failed attempt, it queues a `Failure` report with the latest cause and `Final == false` before returning nil. The client runs queued callbacks in order across batches. If an earlier callback is still running, the new callback can start after Flush returns. A retained message’s final callback follows its non-final reports. Background delivery continues while the client remains open.
+
+## 5. Set `AnonymousId` yourself if you need it with a `UserId`
+
+Up to v4.5.2, the SDK added a new random `anonymousId` to every track, page, screen and group event that had only a `UserId`. The server uses `anonymousId` to keep a user's events in order, so these events could be processed out of order.
+
+In v5, the SDK sends these events without an `anonymousId`, and the server uses the `userId` instead. If a destination or a warehouse query needs an `anonymousId`, set `AnonymousId` to a value that stays the same for that user.
+
+`BeforeEnqueue` hooks no longer see a generated `AnonymousId`. The SDK adds a random one after the hook, and only if both IDs are missing.
+
+If a hook replaces one of these events with an `Identify` that has no ID, validation fails. By default, the SDK then sends the original event, including its `UserId`. If you use such a hook to remove user data, set an `AnonymousId` on the replacement, or set `BeforeEnqueueOnError` to `BeforeEnqueueOnErrorDrop` to drop the event instead.
