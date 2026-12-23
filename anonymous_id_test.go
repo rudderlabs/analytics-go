@@ -32,6 +32,8 @@ func TestEnqueueAnonymousId(t *testing.T) {
 		{name: "only userId", userId: "u", want: ""},
 		{name: "only anonymousId", anonymousId: "a", want: "a"},
 		{name: "only userId with hook", userId: "u", want: "", hook: keep},
+		{name: "blank userId", userId: " ", want: generated},
+		{name: "blank userId with hook", userId: " ", want: generated, hook: keep},
 		{name: "neither with hook", want: generated, hook: keep},
 		{name: "neither, hook adds userId", want: "", hook: setUserId("u")},
 		{name: "only userId, hook sets anonymousId", userId: "u", want: "stable", hook: setAnonymousId("stable")},

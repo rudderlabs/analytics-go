@@ -51,20 +51,7 @@ func (c *client) runBeforeEnqueue(msg Message) (out Message, err error) {
 			out, err = nil, fmt.Errorf("beforeEnqueue panicked with nil")
 		}
 	}()
-	pre := reflect.ValueOf(msg)
-	input := deepCopyValue(pre)
-	// Give the hook an anonymousId to use. It is removed below if the event ends
-	// up with a userId, because the server orders events by anonymousId first.
-	var provisionalId string
-	switch msg.(type) {
-	case Group, Page, Screen, Track:
-		anonymousId := input.FieldByName("AnonymousId")
-		if anonymousId.String() == "" {
-			provisionalId = uid()
-			anonymousId.SetString(provisionalId)
-		}
-	}
-	out = dereferenceMessage(c.BeforeEnqueue(input.Interface().(Message)))
+	out = dereferenceMessage(c.BeforeEnqueue(deepCopyValue(reflect.ValueOf(msg)).Interface().(Message)))
 	if out == nil {
 		completed = true
 		return nil, nil
@@ -90,18 +77,14 @@ func (c *client) runBeforeEnqueue(msg Message) (out Message, err error) {
 		completed = true
 		return nil, err
 	}
-	v := reflect.New(reflect.TypeOf(out)).Elem()
-	v.Set(reflect.ValueOf(out))
-	if provisionalId != "" && v.FieldByName("UserId").String() != "" {
-		if anonymousId := v.FieldByName("AnonymousId"); anonymousId.IsValid() && anonymousId.String() == provisionalId {
-			anonymousId.SetString("")
-		}
-	}
-	if err = c.validateBeforeEnqueue(v.Interface().(Message), true); err != nil {
+	if err = c.validateBeforeEnqueue(out, true); err != nil {
 		completed = true
 		return nil, err
 	}
 
+	pre := reflect.ValueOf(msg)
+	v := reflect.New(reflect.TypeOf(out)).Elem()
+	v.Set(reflect.ValueOf(out))
 	ctx := v.FieldByName("Context").Interface().(*Context)
 	library := pre.FieldByName("Context").Interface().(*Context).Library
 	channel := pre.FieldByName("Channel").String()
