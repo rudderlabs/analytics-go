@@ -126,15 +126,6 @@ func makeHttpClient(transport http.RoundTripper) http.Client {
 	return httpClient
 }
 
-// The server orders events by anonymousId, falling back to userId. A random
-// anonymousId next to a userId would break that user's event order.
-func makeAnonymousId(anonymousId, userId string) string {
-	if anonymousId == "" && userId == "" {
-		return uid()
-	}
-	return anonymousId
-}
-
 func dereferenceMessage(msg Message) Message {
 	switch m := msg.(type) {
 	case *Alias:
