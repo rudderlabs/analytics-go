@@ -51,7 +51,20 @@ func (c *client) runBeforeEnqueue(msg Message) (out Message, err error) {
 			out, err = nil, fmt.Errorf("beforeEnqueue panicked with nil")
 		}
 	}()
-	out = dereferenceMessage(c.BeforeEnqueue(deepCopyValue(reflect.ValueOf(msg)).Interface().(Message)))
+	pre := reflect.ValueOf(msg)
+	input := deepCopyValue(pre)
+	// Give the hook an anonymousId to use. It is removed below if the event ends
+	// up with a userId, because the server orders events by anonymousId first.
+	var provisionalId string
+	switch msg.(type) {
+	case Group, Page, Screen, Track:
+		anonymousId := input.FieldByName("AnonymousId")
+		if anonymousId.String() == "" {
+			provisionalId = uid()
+			anonymousId.SetString(provisionalId)
+		}
+	}
+	out = dereferenceMessage(c.BeforeEnqueue(input.Interface().(Message)))
 	if out == nil {
 		completed = true
 		return nil, nil
@@ -59,42 +72,36 @@ func (c *client) runBeforeEnqueue(msg Message) (out Message, err error) {
 	// The public Message signature excludes primitive results at compile time.
 	// Custom Message implementations cannot be sent by the SDK.
 	var msgType string
-	// Only the final event shows whether both IDs are missing. Without an ID,
-	// validation would fail and the original event would be sent.
-	switch m := out.(type) {
+	switch out.(type) {
 	case Alias:
 		msgType = "alias"
 	case Group:
 		msgType = "group"
-		m.AnonymousId = makeAnonymousId(m.AnonymousId, m.UserId)
-		out = m
 	case Identify:
 		msgType = "identify"
 	case Page:
 		msgType = "page"
-		m.AnonymousId = makeAnonymousId(m.AnonymousId, m.UserId)
-		out = m
 	case Screen:
 		msgType = "screen"
-		m.AnonymousId = makeAnonymousId(m.AnonymousId, m.UserId)
-		out = m
 	case Track:
 		msgType = "track"
-		m.AnonymousId = makeAnonymousId(m.AnonymousId, m.UserId)
-		out = m
 	default:
 		err = fmt.Errorf("beforeEnqueue must return an SDK message or nil, got %T", out)
 		completed = true
 		return nil, err
 	}
-	if err = c.validateBeforeEnqueue(out, true); err != nil {
+	v := reflect.New(reflect.TypeOf(out)).Elem()
+	v.Set(reflect.ValueOf(out))
+	if provisionalId != "" && v.FieldByName("UserId").String() != "" {
+		if anonymousId := v.FieldByName("AnonymousId"); anonymousId.IsValid() && anonymousId.String() == provisionalId {
+			anonymousId.SetString("")
+		}
+	}
+	if err = c.validateBeforeEnqueue(v.Interface().(Message), true); err != nil {
 		completed = true
 		return nil, err
 	}
 
-	pre := reflect.ValueOf(msg)
-	v := reflect.New(reflect.TypeOf(out)).Elem()
-	v.Set(reflect.ValueOf(out))
 	ctx := v.FieldByName("Context").Interface().(*Context)
 	library := pre.FieldByName("Context").Interface().(*Context).Library
 	channel := pre.FieldByName("Channel").String()
