@@ -502,10 +502,14 @@ func (c *client) send(msgs []message, retryAttempt int) {
 			select {
 			case <-time.After(c.RetryAfter(i)):
 			case <-c.quit:
-				// The nodes not tried yet are dropped too.
-				dropped := c.getRevisedMsgs(nodePayload)
-				c.errorf("%d messages dropped because they failed to be sent and the client was closed", len(dropped))
-				c.notifyFailure(dropped, err)
+				c.errorf("%d messages dropped because they failed to be sent and the client was closed", len(b))
+				c.notifyFailure(b, err)
+				// The other nodes left are dropped too, but err is not about them.
+				delete(nodePayload, k)
+				if rest := c.getRevisedMsgs(nodePayload); len(rest) > 0 {
+					c.errorf("%d messages dropped because the client was closed", len(rest))
+					c.notifyFailure(rest, ErrClosed)
+				}
 				return
 			}
 		}
