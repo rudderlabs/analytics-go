@@ -379,17 +379,12 @@ func (c *client) getNodePayload(msgs []message) map[int][]message {
 	return nodePayload
 }
 
-/*
-In the nodepayload , we have sent the payloads till the nodeValue k,
-So we get the payloads for remaining nodes to recompuute the nodePayload
-based on the new targetNodes
-*/
-func (c *client) getRevisedMsgs(nodePayload map[int][]message, startFrom int) []message {
+// Collects the messages of the nodes that are still in the nodePayload, to
+// regroup them for the new node count.
+func (c *client) getRevisedMsgs(nodePayload map[int][]message) []message {
 	msgs := make([]message, 0)
-	for k, v := range nodePayload {
-		if k >= startFrom {
-			msgs = append(msgs, v...)
-		}
+	for _, v := range nodePayload {
+		msgs = append(msgs, v...)
 	}
 	return msgs
 }
@@ -494,7 +489,7 @@ func (c *client) send(msgs []message, retryAttempt int) {
 					time.Sleep(sleepTimeOut)
 				}
 				c.setNodeCount()
-				newMsgs := c.getRevisedMsgs(nodePayload, k)
+				newMsgs := c.getRevisedMsgs(nodePayload)
 				retryAttempt += 1
 				c.send(newMsgs, retryAttempt)
 				return
@@ -512,6 +507,9 @@ func (c *client) send(msgs []message, retryAttempt int) {
 				return
 			}
 		}
+		// Map order is random, so remove each finished node: a later 451 must
+		// resend only what is left.
+		delete(nodePayload, k)
 	}
 }
 
