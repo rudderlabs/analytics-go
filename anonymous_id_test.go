@@ -32,6 +32,10 @@ func TestEnqueueAnonymousId(t *testing.T) {
 		{name: "only userId with hook", userId: "u", want: "", hook: keep},
 		{name: "blank userId", userId: " ", want: generated},
 		{name: "blank userId with hook", userId: " ", want: generated, hook: keep},
+		{name: "invisible userId", userId: "\u200b", want: generated},
+		{name: "invisible userId with hook", userId: "\u200b", want: generated, hook: keep},
+		{name: "invisible anonymousId", anonymousId: "\u3164", want: generated},
+		{name: "invisible anonymousId with hook", anonymousId: "\u3164", want: generated, hook: keep},
 		{name: "neither with hook", want: generated, hook: keep},
 		{name: "neither, hook adds userId", want: "", hook: setUserId("u")},
 		{name: "only userId, hook sets anonymousId", userId: "u", want: "stable", hook: setAnonymousId("stable")},
@@ -50,8 +54,8 @@ func TestEnqueueAnonymousId(t *testing.T) {
 				got, present := r.wire[0]["anonymousId"].(string)
 				switch id.want {
 				case generated:
-					if got == "" {
-						t.Error("anonymousId missing, want a generated one")
+					if len(got) != 36 {
+						t.Errorf("anonymousId = %q, want a generated one", got)
 					}
 				case "":
 					if present {

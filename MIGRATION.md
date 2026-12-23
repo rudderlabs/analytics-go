@@ -119,3 +119,5 @@ Up to v4.5.2, the SDK added a new random `anonymousId` to every track, page, scr
 In v5, the SDK sends these events without an `anonymousId`, and the server uses the `userId` instead. If a destination or a warehouse query needs an `anonymousId`, set `AnonymousId` to a value that stays the same for that user.
 
 `BeforeEnqueue` hooks no longer see a generated `AnonymousId`. The SDK adds a random one after the hook, and only if both IDs are missing.
+
+If a hook replaces one of these events with an `Identify` that has no ID, validation fails. By default, the SDK then sends the original event, including its `UserId`. If you use such a hook to remove user data, set an `AnonymousId` on the replacement, or set `BeforeEnqueueOnError` to `BeforeEnqueueOnErrorDrop` to drop the event instead.
