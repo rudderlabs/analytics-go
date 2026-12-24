@@ -11,9 +11,11 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/grafana/jsonparser"
 )
@@ -126,12 +128,43 @@ func makeHttpClient(transport http.RoundTripper) http.Client {
 	return httpClient
 }
 
-func makeAnonymousId(anonymousId string) string {
-	if anonymousId == "" {
-		return uid()
-	} else {
-		return anonymousId
+// isBlankId matches the gateway, which removes spaces and invisible characters
+// from IDs and rejects the whole batch if an event has neither ID left.
+func isBlankId(id string) bool {
+	// Invisible characters that unicode.IsPrint reports as printable.
+	const invisible = "\u034F\u115F\u1160\u17B4\u17B5\u2800\u3164\uFFA0"
+	for _, r := range id {
+		if r != ' ' && unicode.IsPrint(r) && !strings.ContainsRune(invisible, r) {
+			return false
+		}
 	}
+	return true
+}
+
+// addAnonymousId adds a random anonymousId only if both IDs are blank. The
+// server orders events by anonymousId, falling back to userId, so a random one
+// next to a userId would break that user's event order.
+func addAnonymousId(msg Message) Message {
+	add := func(anonymousId *string, userId string) {
+		if isBlankId(*anonymousId) && isBlankId(userId) {
+			*anonymousId = uid()
+		}
+	}
+	switch m := msg.(type) {
+	case Group:
+		add(&m.AnonymousId, m.UserId)
+		return m
+	case Page:
+		add(&m.AnonymousId, m.UserId)
+		return m
+	case Screen:
+		add(&m.AnonymousId, m.UserId)
+		return m
+	case Track:
+		add(&m.AnonymousId, m.UserId)
+		return m
+	}
+	return msg
 }
 
 func dereferenceMessage(msg Message) Message {
@@ -207,7 +240,6 @@ func (c *client) Enqueue(msg Message) (err error) {
 		m.MessageId = makeMessageId(m.MessageId, id)
 		m.OriginalTimestamp = makeTimestamp(m.OriginalTimestamp, ts)
 		m.SentAt = m.OriginalTimestamp
-		m.AnonymousId = makeAnonymousId(m.AnonymousId)
 		m.Context = c.makeContext(m.Context)
 		m.Channel = "server"
 		msg = m
@@ -226,7 +258,6 @@ func (c *client) Enqueue(msg Message) (err error) {
 		m.MessageId = makeMessageId(m.MessageId, id)
 		m.OriginalTimestamp = makeTimestamp(m.OriginalTimestamp, ts)
 		m.SentAt = m.OriginalTimestamp
-		m.AnonymousId = makeAnonymousId(m.AnonymousId)
 		m.Context = c.makeContext(m.Context)
 		m.Channel = "server"
 		msg = m
@@ -236,7 +267,6 @@ func (c *client) Enqueue(msg Message) (err error) {
 		m.MessageId = makeMessageId(m.MessageId, id)
 		m.OriginalTimestamp = makeTimestamp(m.OriginalTimestamp, ts)
 		m.SentAt = m.OriginalTimestamp
-		m.AnonymousId = makeAnonymousId(m.AnonymousId)
 		m.Context = c.makeContext(m.Context)
 		m.Channel = "server"
 		msg = m
@@ -246,7 +276,6 @@ func (c *client) Enqueue(msg Message) (err error) {
 		m.MessageId = makeMessageId(m.MessageId, id)
 		m.OriginalTimestamp = makeTimestamp(m.OriginalTimestamp, ts)
 		m.SentAt = m.OriginalTimestamp
-		m.AnonymousId = makeAnonymousId(m.AnonymousId)
 		m.Context = c.makeContext(m.Context)
 		m.Channel = "server"
 		msg = m
@@ -267,6 +296,7 @@ func (c *client) Enqueue(msg Message) (err error) {
 			return
 		}
 	}
+	msg = addAnonymousId(msg)
 
 	defer func() {
 		// When the `msgs` channel is closed writing to it will trigger a panic.
@@ -374,7 +404,9 @@ func (c *client) getNodePayload(msgs []message) map[int][]message {
 		}
 		rudderId := userID + ":" + anonymousID
 		hashInt := crc32.ChecksumIEEE([]byte(rudderId))
-		nodePayload[int(hashInt)%totalNodes] = append(nodePayload[int(hashInt)%totalNodes], msg)
+		// int64, because int(hashInt) can be negative on 32-bit builds
+		node := int(int64(hashInt) % int64(totalNodes))
+		nodePayload[node] = append(nodePayload[node], msg)
 	}
 	return nodePayload
 }
