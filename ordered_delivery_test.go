@@ -443,34 +443,69 @@ func TestOrderedExecutor(t *testing.T) {
 	defer ex.close()
 	blocked, release := gate()
 	defer release()
-	started := make(chan string, 3)
-	finished := make(chan string, 3)
-	if !ex.do(func() {
-		started <- "first"
-		<-blocked
-		finished <- "first"
-	}) {
-		t.Fatal("first task rejected")
-	}
-	orderedReceive(t, started)
-	for _, task := range []string{"second", "third"} {
-		task := task
-		if !ex.do(func() {
-			finished <- task
+	started := make(chan struct{})
+	finished := make(chan string, 5)
+	dropped := make(chan string, 5)
+	add := func(name string, run func()) {
+		if !ex.do(task{
+			run:  func() { run(); finished <- name },
+			drop: func() { dropped <- name },
 		}) {
-			t.Fatalf("%s task rejected", task)
+			t.Fatalf("%s task rejected", name)
 		}
 	}
-	if ex.do(func() {}) {
-		t.Fatal("executor accepted a task past capacity")
+	add("running", func() { close(started); <-blocked })
+	orderedReceive(t, started)
+	for _, name := range []string{"1", "2", "3", "4"} {
+		add(name, func() {})
 	}
-	select {
-	case event := <-finished:
-		t.Fatalf("%s finished before the first task was released", event)
-	case <-time.After(10 * time.Millisecond):
+	// The running task counts towards the limit but is never dropped
+	orderedEvents(t, dropped, "1", "2")
+	if len(finished) != 0 {
+		t.Fatalf("%s finished before the running task", <-finished)
 	}
 	release()
-	orderedEvents(t, finished, "first", "second", "third")
+	orderedEvents(t, finished, "running", "3", "4")
+}
+
+func TestOrderedDeliveryFullQueueDropsOldest(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	blocked, release := gate()
+	arrivals := make(chan string, 5)
+	dropped := make(chan string, 5)
+	cli, flush := newFlushClient(t, Config{
+		BatchSize:             1,
+		DisableGzip:           true,
+		maxConcurrentRequests: 3,
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			event := orderedTracks(t, req)[0].Event
+			arrivals <- event
+			if event == "0" {
+				entered <- struct{}{}
+				<-blocked
+			}
+			return testTransportOK.RoundTrip(req)
+		}),
+		Callback: testCallback{nil, func(msg Message, err error) {
+			requireOutcome(t, err, DeliveryQueueFull, 0)
+			dropped <- msg.(Track).Event
+		}},
+	})
+	defer cli.Close()
+	defer release()
+	orderedEnqueue(t, cli, Track{UserId: "user", Event: "0"})
+	orderedReceive(t, entered)
+	for _, event := range []string{"1", "2", "3"} {
+		orderedEnqueue(t, cli, Track{UserId: "user", Event: event})
+	}
+	if event := orderedReceive(t, dropped); event != "1" {
+		t.Fatalf("dropped event %q, want the oldest waiting one", event)
+	}
+	release()
+	if err := flush.Flush(flushCtx(t)); err != nil {
+		t.Fatal(err)
+	}
+	orderedEvents(t, arrivals, "0", "2", "3")
 }
 
 func TestQueueFullCallbackCanEnqueue(t *testing.T) {

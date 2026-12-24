@@ -131,7 +131,7 @@ This keeps the order of `Enqueue` calls made one after another on one client. It
 Check these before you upgrade:
 
 - **Throughput:** each batch waits for the previous response. At 100 ms per request, one client sends about 2,400 events per second with the default `BatchSize` of 250, or about 9,000 with 1,000. A batch is also limited to `MaxBatchBytes` (500 KB by default).
-- **Queue limit:** if events arrive faster than that, batches wait in memory. At 1,000 unfinished batches, the newest one is dropped and reported as `DeliveryQueueFull`.
+- **Queue limit:** if events arrive faster than that, batches wait in memory. The client keeps up to 1,000 unfinished batches. Past that, it drops the oldest waiting batch and reports it as `DeliveryQueueFull`. With `ParallelDelivery`, it drops the newest one, as in v4.
 - **Callbacks:** a slow `Success` or `Failure` callback now delays the next batch. A callback must not wait for the delivery of another event.
 - **`Close`:** it sends the waiting batches one after another, so it can take longer. If a request fails with a retryable error while the client is closing, the batches still waiting are reported as `DeliveryTerminal` with `Attempts == 0`.
 

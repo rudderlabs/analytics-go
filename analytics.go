@@ -406,8 +406,17 @@ func (c *client) sendAsync(msgs []message, wg *sync.WaitGroup, ex *executor) {
 		wg.Done()
 	}
 
+	drop := func() {
+		c.errorf("sending messages failed - %s", ErrTooManyRequests)
+		// Not on the client loop, or a callback that calls Enqueue can block it.
+		go func() {
+			defer finish()
+			c.notifyFailure(msgs, newDeliveryError(DeliveryQueueFull, ErrTooManyRequests, 0, time.Time{}))
+		}()
+	}
+
 	wg.Add(1)
-	if !ex.do(func() {
+	if !ex.do(task{drop: drop, run: func() {
 		defer finish()
 		defer c.recoverSendPanic()
 		if err := c.closeFailure.Load(); err != nil {
@@ -416,13 +425,8 @@ func (c *client) sendAsync(msgs []message, wg *sync.WaitGroup, ex *executor) {
 			return
 		}
 		c.sendBatch(d, msgs)
-	}) {
-		c.errorf("sending messages failed - %s", ErrTooManyRequests)
-		// Not on the client loop, or a callback that calls Enqueue can block it.
-		go func() {
-			defer finish()
-			c.notifyFailure(msgs, newDeliveryError(DeliveryQueueFull, ErrTooManyRequests, 0, time.Time{}))
-		}()
+	}}) {
+		drop()
 	}
 }
 

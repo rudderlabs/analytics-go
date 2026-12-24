@@ -2,8 +2,11 @@ package analytics
 
 import "sync"
 
+// drop runs instead of run if a newer task takes this one's place.
+type task struct{ run, drop func() }
+
 type executor struct {
-	queue    chan func()
+	queue    chan task
 	mutex    sync.Mutex
 	size     int
 	cap      int
@@ -12,7 +15,7 @@ type executor struct {
 
 func newExecutor(cap int, parallel bool) *executor {
 	e := &executor{
-		queue:    make(chan func(), cap),
+		queue:    make(chan task, cap),
 		cap:      cap,
 		parallel: parallel,
 	}
@@ -20,13 +23,22 @@ func newExecutor(cap int, parallel bool) *executor {
 	return e
 }
 
-func (e *executor) do(task func()) (ok bool) {
+func (e *executor) do(t task) (ok bool) {
 	e.mutex.Lock()
 
 	if e.size != e.cap {
-		e.queue <- task
+		e.queue <- t
 		e.size++
 		ok = true
+	} else if !e.parallel {
+		// Make room by dropping the oldest waiting task, not the running one.
+		select {
+		case oldest := <-e.queue:
+			oldest.drop()
+			e.queue <- t
+			ok = true
+		default:
+		}
 	}
 
 	e.mutex.Unlock()
@@ -38,18 +50,18 @@ func (e *executor) close() {
 }
 
 func (e *executor) loop() {
-	for task := range e.queue {
+	for t := range e.queue {
 		if e.parallel {
-			go e.run(task)
+			go e.run(t)
 		} else {
-			e.run(task)
+			e.run(t)
 		}
 	}
 }
 
-func (e *executor) run(task func()) {
+func (e *executor) run(t task) {
 	defer e.done()
-	task()
+	t.run()
 }
 
 func (e *executor) done() {
