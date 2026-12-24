@@ -73,6 +73,9 @@ type client struct {
 	totalNodes   atomic.Int64
 	requestSlots chan struct{}
 
+	// Held for reading while Enqueue sends to msgs, and for writing to close it.
+	sendMu sync.RWMutex
+
 	// Batches in a row that hit a retryable failure while the client was
 	// closing, and the last error. Only the ordered delivery goroutine uses them.
 	closeFailures int
@@ -310,18 +313,18 @@ func (c *client) Enqueue(msg Message) (err error) {
 	}
 	msg = addAnonymousId(msg)
 
-	defer func() {
-		// When the `msgs` channel is closed writing to it will trigger a panic.
-		// To avoid letting the panic propagate to the caller we recover from it
-		// and instead report that the client has been closed and shouldn't be
-		// used anymore.
-		if recover() != nil {
-			err = ErrClosed
-		}
-	}()
-
-	c.msgs <- msg
-	return
+	// The loop closes msgs only after quit is closed and no send is in progress.
+	c.sendMu.RLock()
+	defer c.sendMu.RUnlock()
+	if c.isClosing() {
+		return ErrClosed
+	}
+	select {
+	case c.msgs <- msg:
+		return nil
+	case <-c.quit:
+		return ErrClosed
+	}
 }
 
 // Close and flush metrics.
@@ -785,7 +788,9 @@ func (c *client) loop() {
 
 			// Drain the msg channel, we have to close it first so no more
 			// messages can be pushed and otherwise the loop would never end.
+			c.sendMu.Lock()
 			close(c.msgs)
+			c.sendMu.Unlock()
 			for msg := range c.msgs {
 				c.push(&mq, msg, wg, ex)
 			}

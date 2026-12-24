@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"github.com/grafana/jsonparser"
 )
 
 // Values implementing this interface are used by analytics clients to notify
@@ -85,7 +87,8 @@ func (m message) MarshalJSON() ([]byte, error) {
 	return m.json, nil
 }
 
-// setSentAt remarshalls the message with a new sentAt timestamp
+// setSentAt patches the JSON instead of marshalling msg again, because the
+// application may have changed its maps while the batch was waiting.
 func (m *message) setSentAt(ts time.Time) (err error) {
 	switch msg := m.msg.(type) {
 	case Alias:
@@ -111,7 +114,11 @@ func (m *message) setSentAt(ts time.Time) (err error) {
 		return
 	}
 
-	m.json, err = json.Marshal(m.msg)
+	sentAt, err := ts.MarshalJSON()
+	if err != nil {
+		return
+	}
+	m.json, err = jsonparser.Set(m.json, sentAt, "sentAt")
 	return
 }
 

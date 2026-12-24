@@ -540,3 +540,86 @@ func TestQueueFullCallbackCanEnqueue(t *testing.T) {
 	release()
 	cli.Close()
 }
+
+func TestQueueFullCallbackEnqueueDuringClose(t *testing.T) {
+	blocked, release := gate()
+	results := make(chan error, 10)
+	var accepted, reported atomic.Int32
+	var cli Client
+	cli, _ = newFlushClient(t, Config{
+		BatchSize:             1,
+		maxConcurrentRequests: 1,
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			<-blocked
+			return testTransportOK.RoundTrip(req)
+		}),
+		Callback: testCallback{
+			func(Message) { reported.Add(1) },
+			func(msg Message, err error) {
+				reported.Add(1)
+				if errors.Is(err, ErrTooManyRequests) && msg.(Track).Event != "again" {
+					<-cli.(*client).quit
+					err := cli.Enqueue(Track{UserId: "user", Event: "again"})
+					if err == nil {
+						accepted.Add(1)
+					}
+					results <- err
+				}
+			},
+		},
+	})
+	for index := 0; index < 10; index++ {
+		orderedEnqueue(t, cli, Track{UserId: "user", Event: strconv.Itoa(index)})
+		accepted.Add(1)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- cli.Close() }()
+	for index := 0; index < 9; index++ {
+		if err := orderedReceive(t, results); err != nil && !errors.Is(err, ErrClosed) {
+			t.Errorf("Enqueue during Close: %v", err)
+		}
+	}
+	release()
+	if err := orderedReceive(t, closed); err != nil {
+		t.Fatal(err)
+	}
+	if accepted.Load() != reported.Load() {
+		t.Errorf("accepted %d events but reported %d", accepted.Load(), reported.Load())
+	}
+}
+
+func TestOrderedDeliveryWaitingBatchKeepsPayload(t *testing.T) {
+	arrivals := make(chan Track, 2)
+	cli, flush := newFlushClient(t, Config{
+		BatchSize:        1,
+		DisableGzip:      true,
+		maxRetryDuration: 100 * time.Millisecond,
+		RetryAfter:       func(int) time.Duration { return time.Minute },
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			track := orderedTracks(t, req)[0]
+			arrivals <- track
+			if track.Event == "held" {
+				return deliveryResponse(req, 503, "busy")
+			}
+			return testTransportOK.RoundTrip(req)
+		}),
+	})
+	shared := Properties{"value": "original"}
+	for _, event := range []string{"held", "waiting"} {
+		orderedEnqueue(t, cli, Track{UserId: "user", Event: event, Properties: shared})
+	}
+	if err := flush.Flush(flushCtx(t)); err != nil {
+		t.Fatal(err)
+	}
+	shared["value"] = "changed"
+	cli.Close()
+	for _, event := range []string{"held", "waiting"} {
+		track := orderedReceive(t, arrivals)
+		if track.Event != event || track.Properties["value"] != "original" {
+			t.Errorf("sent %q with value %q, want %q with the original value", track.Event, track.Properties["value"], event)
+		}
+		if !track.SentAt.After(track.OriginalTimestamp) {
+			t.Errorf("event %q has sentAt %v, want it after %v", event, track.SentAt, track.OriginalTimestamp)
+		}
+	}
+}
