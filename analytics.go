@@ -72,7 +72,11 @@ type client struct {
 	shutdown     chan struct{}
 	totalNodes   atomic.Int64
 	requestSlots chan struct{}
-	closeFailure atomic.Pointer[error]
+
+	// Batches in a row that hit a retryable failure while the client was
+	// closing, and the last error. Only the ordered delivery goroutine uses them.
+	closeFailures int
+	closeErr      error
 
 	// The loop snapshots pending deliveries after draining messages accepted before Flush.
 	flushes   chan chan []*delivery
@@ -419,12 +423,24 @@ func (c *client) sendAsync(msgs []message, wg *sync.WaitGroup, ex *executor) {
 	if !ex.do(task{drop: drop, run: func() {
 		defer finish()
 		defer c.recoverSendPanic()
-		if err := c.closeFailure.Load(); err != nil {
-			c.errorf("%d messages dropped after 0 attempts (%s): %v", len(msgs), DeliveryTerminal, *err)
-			c.notifyFailure(msgs, newDeliveryError(DeliveryTerminal, *err, 0, time.Time{}))
+		if c.ParallelDelivery {
+			c.sendBatch(d, msgs)
+			return
+		}
+		// One failure can be a blip. After two in a row, trying every waiting
+		// batch could keep Close busy for a long time.
+		if c.closeFailures == 2 {
+			c.errorf("%d messages dropped after 0 attempts (%s): %v", len(msgs), DeliveryTerminal, c.closeErr)
+			c.notifyFailure(msgs, newDeliveryError(DeliveryTerminal, c.closeErr, 0, time.Time{}))
 			return
 		}
 		c.sendBatch(d, msgs)
+		if d.retryErr != nil && c.isClosing() {
+			c.closeFailures++
+			c.closeErr = d.retryErr
+		} else {
+			c.closeFailures = 0
+		}
 	}}) {
 		drop()
 	}

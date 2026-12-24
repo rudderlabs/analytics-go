@@ -15,6 +15,8 @@ type delivery struct {
 	changed chan struct{}
 	done    bool
 	nodes   map[*nodeDelivery]struct{}
+	// Set if messages were dropped after a retryable failure.
+	retryErr error
 }
 
 // One worker invokes queued callbacks for the client. A blocked callback only
@@ -246,19 +248,18 @@ func (c *client) sendNode(d *delivery, n *nodeDelivery, k, total int, h retryHis
 		c.errorf("%d messages dropped after %d attempts (%s): %v", len(n.msgs), h.attempts, kind, err)
 		d.complete(c, n, newDeliveryError(kind, err, h.attempts, h.started))
 	}
-	failRetry := func(kind DeliveryKind, failedWhileClosing bool) {
-		err := h.lastErr
-		if failedWhileClosing {
-			c.closeFailure.Store(&err)
-		}
-		fail(kind, err)
+	failRetry := func(kind DeliveryKind) {
+		d.mu.Lock()
+		d.retryErr = h.lastErr
+		d.mu.Unlock()
+		fail(kind, h.lastErr)
 	}
 	for {
 		if !h.started.IsZero() && time.Since(h.started) >= c.maxElapsedTime {
 			if h.lastErr == nil {
 				h.lastErr = context.DeadlineExceeded
 			}
-			fail(DeliveryRetryExhausted, h.lastErr)
+			failRetry(DeliveryRetryExhausted)
 			return
 		}
 		body, err := c.getMarshalled(n.msgs, h.attempts > 0)
@@ -275,8 +276,6 @@ func (c *client) sendNode(d *delivery, n *nodeDelivery, k, total int, h retryHis
 			d.complete(c, n, nil)
 			return
 		}
-		// Only a new failed attempt can stop the ordered shutdown drain.
-		failedWhileClosing := started && !c.ParallelDelivery && c.isClosing()
 		// A slot wait never overwrites the result of a real HTTP attempt.
 		if started || h.lastErr == nil {
 			h.lastErr = err
@@ -289,7 +288,7 @@ func (c *client) sendNode(d *delivery, n *nodeDelivery, k, total int, h retryHis
 		}
 		limit := h.started.Add(c.maxElapsedTime)
 		if h.attempts >= maxAttempts || !time.Now().Before(limit) {
-			failRetry(DeliveryRetryExhausted, failedWhileClosing)
+			failRetry(DeliveryRetryExhausted)
 			return
 		}
 		var delay time.Duration
@@ -304,7 +303,7 @@ func (c *client) sendNode(d *delivery, n *nodeDelivery, k, total int, h retryHis
 		}
 		next := time.Now().Add(delay)
 		if !next.Before(limit) {
-			failRetry(DeliveryRetryExhausted, failedWhileClosing)
+			failRetry(DeliveryRetryExhausted)
 			return
 		}
 		d.schedule(n, h, next)
@@ -319,7 +318,7 @@ func (c *client) sendNode(d *delivery, n *nodeDelivery, k, total int, h retryHis
 			}
 		}
 		if c.isClosing() && !(resize && delay == 0 && time.Since(h.started) < c.maxRetryDuration) {
-			failRetry(DeliveryTerminal, failedWhileClosing)
+			failRetry(DeliveryTerminal)
 			return
 		}
 		d.schedule(n, h, time.Time{})

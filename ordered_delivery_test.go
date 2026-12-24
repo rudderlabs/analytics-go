@@ -257,20 +257,24 @@ func testRetrySentAt(t *testing.T, parallel bool) {
 }
 
 func TestOrderedDeliveryClose(t *testing.T) {
+	all := func(int) bool { return true }
 	for _, test := range []struct {
 		name       string
 		status     int
+		fails      func(index int) bool
 		retryAfter string
 		wait       bool
 		wantPosts  int
-		firstKind  DeliveryKind
+		kind       DeliveryKind
 	}{
-		{name: "healthy", wantPosts: 21},
-		{name: "terminal", status: 400, wantPosts: 21, firstKind: DeliveryTerminal},
-		{name: "outage", status: 503, wantPosts: 1, firstKind: DeliveryTerminal},
-		{name: "earlier failure", status: 503, wait: true, wantPosts: 2, firstKind: DeliveryTerminal},
-		{name: "long Retry-After", status: 503, retryAfter: "3600", wantPosts: 1, firstKind: DeliveryRetryExhausted},
-		{name: "delayed resize", status: 451, retryAfter: "1", wantPosts: 1, firstKind: DeliveryTerminal},
+		{name: "healthy", fails: func(int) bool { return false }, wantPosts: 21},
+		{name: "terminal", status: 400, fails: all, wantPosts: 21, kind: DeliveryTerminal},
+		{name: "one failure", status: 503, fails: func(index int) bool { return index == 0 }, wantPosts: 21, kind: DeliveryTerminal},
+		{name: "failures not in a row", status: 503, fails: func(index int) bool { return index%2 == 0 }, wantPosts: 21, kind: DeliveryTerminal},
+		{name: "outage", status: 503, fails: all, wantPosts: 2, kind: DeliveryTerminal},
+		{name: "outage before Close", status: 503, fails: all, wait: true, wantPosts: 2, kind: DeliveryTerminal},
+		{name: "long Retry-After", status: 503, fails: all, retryAfter: "3600", wantPosts: 2, kind: DeliveryRetryExhausted},
+		{name: "delayed resize", status: 451, fails: all, retryAfter: "1", wantPosts: 2, kind: DeliveryTerminal},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			const count = 21
@@ -294,7 +298,7 @@ func TestOrderedDeliveryClose(t *testing.T) {
 						entered <- struct{}{}
 						<-blocked
 					}
-					if test.status == 0 || (test.status == 400 && event != "0") {
+					if index, _ := strconv.Atoi(event); !test.fails(index) {
 						return testTransportOK.RoundTrip(req)
 					}
 					resp, err := deliveryResponse(req, test.status, "outage")
@@ -353,18 +357,14 @@ func TestOrderedDeliveryClose(t *testing.T) {
 				}
 				seen[result.event] = true
 				switch {
-				case index == 0 && test.firstKind != "":
-					requireOutcome(t, result.err, test.firstKind, 1)
-				case index >= test.wantPosts || test.wait && index == 1:
-					attempts := 0
-					if index < test.wantPosts {
-						attempts = 1
-					}
-					outcome := requireOutcome(t, result.err, DeliveryTerminal, attempts)
+				case index >= test.wantPosts:
+					outcome := requireOutcome(t, result.err, DeliveryTerminal, 0)
 					var api APIError
 					if !errors.As(outcome, &api) || api.StatusCode != test.status {
 						t.Errorf("event %s: expected API error %d, got %v", result.event, test.status, outcome)
 					}
+				case test.fails(index):
+					requireOutcome(t, result.err, test.kind, 1)
 				default:
 					if result.err != nil {
 						t.Errorf("event %s: %v", result.event, result.err)
