@@ -2,7 +2,7 @@ name: Server SDK E2E
 
 on:
   pull_request:
-    branches: [master]
+    branches: [master, main, main-v4]
     types: [opened, reopened, synchronize, ready_for_review]
 
 permissions: {}
@@ -26,6 +26,17 @@ jobs:
         uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
         with:
           egress-policy: audit
+      - name: Select the release branch and expected module major
+        id: target
+        shell: bash
+        run: |
+          case "$GITHUB_BASE_REF" in
+            master)  lane=current; major=4 ;;
+            main)    lane=current; major=5 ;;
+            main-v4) lane=previous; major=4 ;;
+            *) exit 1 ;;
+          esac
+          printf 'lane=%s\nmajor=%s\n' "$lane" "$major" >> "$GITHUB_OUTPUT"
       # Do not check out or execute PR code in this credential-bearing job.
       - name: Create a central validation token
         id: token
@@ -37,7 +48,9 @@ jobs:
           repositories: rudder-sdk-e2e-tests
           permission-actions: write
       - name: Validate the candidate through the shared harness
-        uses: rudderlabs/github-action-sdk-e2e@e9cb787ee60ad7cd9ade4c6b819e5d17b4d093a1 # full live E2E, cleanup, and initial run-lookup retry (#21, #22)
+        uses: rudderlabs/github-action-sdk-e2e@b82f24c994dcf70954ce3f30df84d01700caf1f8 # SDK-7450 draft, repin after #24 lands and before merging
         with:
           token: ${{ steps.token.outputs.token }}
+          lane: ${{ steps.target.outputs.lane }}
+          sdk-major: ${{ steps.target.outputs.major }}
           suite: full
