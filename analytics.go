@@ -379,17 +379,11 @@ func (c *client) getNodePayload(msgs []message) map[int][]message {
 	return nodePayload
 }
 
-/*
-In the nodepayload , we have sent the payloads till the nodeValue k,
-So we get the payloads for remaining nodes to recompuute the nodePayload
-based on the new targetNodes
-*/
-func (c *client) getRevisedMsgs(nodePayload map[int][]message, startFrom int) []message {
+// Collects the messages of the nodes that are still in the nodePayload.
+func (c *client) getRevisedMsgs(nodePayload map[int][]message) []message {
 	msgs := make([]message, 0)
-	for k, v := range nodePayload {
-		if k >= startFrom {
-			msgs = append(msgs, v...)
-		}
+	for _, v := range nodePayload {
+		msgs = append(msgs, v...)
 	}
 	return msgs
 }
@@ -494,7 +488,7 @@ func (c *client) send(msgs []message, retryAttempt int) {
 					time.Sleep(sleepTimeOut)
 				}
 				c.setNodeCount()
-				newMsgs := c.getRevisedMsgs(nodePayload, k)
+				newMsgs := c.getRevisedMsgs(nodePayload)
 				retryAttempt += 1
 				c.send(newMsgs, retryAttempt)
 				return
@@ -502,6 +496,7 @@ func (c *client) send(msgs []message, retryAttempt int) {
 			if i == attempts-1 {
 				c.errorf("%d messages dropped because they failed to be sent after %d attempts", len(b), attempts)
 				c.notifyFailure(b, err)
+				break
 			}
 			// Wait for either a retry timeout or the client to be closed.
 			select {
@@ -509,9 +504,18 @@ func (c *client) send(msgs []message, retryAttempt int) {
 			case <-c.quit:
 				c.errorf("%d messages dropped because they failed to be sent and the client was closed", len(b))
 				c.notifyFailure(b, err)
+				// The other nodes left are dropped too, but err is not about them.
+				delete(nodePayload, k)
+				if rest := c.getRevisedMsgs(nodePayload); len(rest) > 0 {
+					c.errorf("%d messages dropped because the client was closed", len(rest))
+					c.notifyFailure(rest, ErrClosed)
+				}
 				return
 			}
 		}
+		// Map order is random, so remove each finished node: a later 451 must
+		// resend only what is left.
+		delete(nodePayload, k)
 	}
 }
 
