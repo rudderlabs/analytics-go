@@ -53,6 +53,13 @@ type Config struct {
 	// which is independent from the number of embedded messages.
 	BatchSize int
 
+	// ParallelDelivery sends batches in parallel, so a newer batch can reach
+	// the server before an older one. By default the client sends one batch at
+	// a time, and a failed batch holds the later ones until it succeeds or is
+	// dropped. For a high volume, raise BatchSize first, and set this only if
+	// the order of events does not matter.
+	ParallelDelivery bool
+
 	// When set to true the client will send more frequent and detailed messages
 	// to its logger.
 	Verbose bool

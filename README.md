@@ -128,6 +128,12 @@ if err := client.Flush(ctx); err != nil {
 }
 ```
 
+## Event order
+
+The client sends one batch at a time, in the order of your `Enqueue` calls. If a batch fails, the later ones wait until it succeeds or is dropped.
+
+At 100 ms per request, one client sends about 2,400 events per second with the default `BatchSize` of 250. For a higher volume, raise `BatchSize`. If order doesn't matter to you, set `ParallelDelivery: true` to send up to 1,000 batches in parallel. See [the migration guide](MIGRATION.md#6-batches-are-sent-in-order-by-default) for the limits.
+
 ## Gzip support
 
 The Go SDK supports Gzip compression from version 4.1.0 and it is enabled by default. However, you can disable this feature by setting the `DisableGzip` parameter to `true` while initializing the SDK, as shown:

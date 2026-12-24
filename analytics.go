@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -72,10 +73,19 @@ type client struct {
 	totalNodes   atomic.Int64
 	requestSlots chan struct{}
 
+	// Held for reading while Enqueue sends to msgs, and for writing to close it.
+	sendMu sync.RWMutex
+
+	// Batches in a row that hit a retryable failure while the client was
+	// closing, and the last error. Only the ordered delivery goroutine uses them.
+	closeFailures int
+	closeErr      error
+
 	// The loop snapshots pending deliveries after draining messages accepted before Flush.
 	flushes   chan chan []*delivery
 	pendingMu sync.Mutex
-	pending   map[*delivery]struct{}
+	pending   map[*delivery]uint64
+	nextBatch uint64
 	reports   reportQueue
 
 	// This HTTP client is used to send requests to the backend, it uses the
@@ -112,7 +122,7 @@ func NewWithConfig(writeKey string, config Config) (cli Client, err error) {
 		quit:         make(chan struct{}),
 		shutdown:     make(chan struct{}),
 		flushes:      make(chan chan []*delivery, 1),
-		pending:      make(map[*delivery]struct{}),
+		pending:      make(map[*delivery]uint64),
 		http:         makeHttpClient(config.Transport),
 	}
 	c.totalNodes.Store(1)
@@ -303,18 +313,18 @@ func (c *client) Enqueue(msg Message) (err error) {
 	}
 	msg = addAnonymousId(msg)
 
-	defer func() {
-		// When the `msgs` channel is closed writing to it will trigger a panic.
-		// To avoid letting the panic propagate to the caller we recover from it
-		// and instead report that the client has been closed and shouldn't be
-		// used anymore.
-		if recover() != nil {
-			err = ErrClosed
-		}
-	}()
-
-	c.msgs <- msg
-	return
+	// The loop closes msgs only after quit is closed and no send is in progress.
+	c.sendMu.RLock()
+	defer c.sendMu.RUnlock()
+	if c.isClosing() {
+		return ErrClosed
+	}
+	select {
+	case c.msgs <- msg:
+		return nil
+	case <-c.quit:
+		return ErrClosed
+	}
 }
 
 // Close and flush metrics.
@@ -363,7 +373,9 @@ func (c *client) Flush(ctx context.Context) error {
 		pending = c.pendingDeliveries()
 	}
 	for _, d := range pending {
-		d.wait(wait, deadline)
+		if d.wait(wait, deadline) && !c.ParallelDelivery {
+			break
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -381,13 +393,17 @@ func (c *client) pendingDeliveries() []*delivery {
 	for d := range c.pending {
 		pending = append(pending, d)
 	}
+	sort.Slice(pending, func(left, right int) bool {
+		return c.pending[pending[left]] < c.pending[pending[right]]
+	})
 	return pending
 }
 
 func (c *client) sendAsync(msgs []message, wg *sync.WaitGroup, ex *executor) {
 	d := newDelivery()
 	c.pendingMu.Lock()
-	c.pending[d] = struct{}{}
+	c.pending[d] = c.nextBatch
+	c.nextBatch++
 	c.pendingMu.Unlock()
 	finish := func() {
 		d.finish()
@@ -397,15 +413,39 @@ func (c *client) sendAsync(msgs []message, wg *sync.WaitGroup, ex *executor) {
 		wg.Done()
 	}
 
+	drop := func() {
+		c.errorf("sending messages failed - %s", ErrTooManyRequests)
+		// Not on the client loop, or a callback that calls Enqueue can block it.
+		go func() {
+			defer finish()
+			c.notifyFailure(msgs, newDeliveryError(DeliveryQueueFull, ErrTooManyRequests, 0, time.Time{}))
+		}()
+	}
+
 	wg.Add(1)
-	if !ex.do(func() {
+	if !ex.do(task{drop: drop, run: func() {
 		defer finish()
 		defer c.recoverSendPanic()
+		if c.ParallelDelivery {
+			c.sendBatch(d, msgs)
+			return
+		}
+		// One failure can be a blip. After two in a row, trying every waiting
+		// batch could keep Close busy for a long time.
+		if c.closeFailures == 2 {
+			c.errorf("%d messages dropped after 0 attempts (%s): %v", len(msgs), DeliveryTerminal, c.closeErr)
+			c.notifyFailure(msgs, newDeliveryError(DeliveryTerminal, c.closeErr, 0, time.Time{}))
+			return
+		}
 		c.sendBatch(d, msgs)
-	}) {
-		c.errorf("sending messages failed - %s", ErrTooManyRequests)
-		c.notifyFailure(msgs, newDeliveryError(DeliveryQueueFull, ErrTooManyRequests, 0, time.Time{}))
-		finish()
+		if d.retryErr != nil && c.isClosing() {
+			c.closeFailures++
+			c.closeErr = d.retryErr
+		} else {
+			c.closeFailures = 0
+		}
+	}}) {
+		drop()
 	}
 }
 
@@ -507,11 +547,23 @@ func (c *client) clusterNodeCount(ctx context.Context) (int, error) {
 	return int(nodeCount), nil
 }
 
-func (c *client) getMarshalled(msgs []message) ([]byte, error) {
-	nodeBatch, err := json.Marshal(batch{
-		Messages: msgs,
-	})
-	return nodeBatch, err
+func (c *client) getMarshalled(msgs []message, retry bool) ([]byte, error) {
+	if retry {
+		sentAt, err := c.now().MarshalJSON()
+		if err != nil {
+			return nil, err
+		}
+		// Retained callbacks can read msgs, and the application can edit its maps.
+		patched := make([]message, len(msgs))
+		for i, msg := range msgs {
+			patched[i].json, err = jsonparser.Set(msg.json, sentAt, "sentAt")
+			if err != nil {
+				return nil, err
+			}
+		}
+		msgs = patched
+	}
+	return json.Marshal(batch{Messages: msgs})
 }
 
 func (c *client) isClosing() bool {
@@ -704,7 +756,7 @@ func (c *client) loop() {
 	tick := time.NewTicker(c.Interval)
 	defer tick.Stop()
 
-	ex := newExecutor(c.maxConcurrentRequests)
+	ex := newExecutor(c.maxConcurrentRequests, c.ParallelDelivery)
 	defer ex.close()
 
 	mq := messageQueue{
@@ -736,7 +788,9 @@ func (c *client) loop() {
 
 			// Drain the msg channel, we have to close it first so no more
 			// messages can be pushed and otherwise the loop would never end.
+			c.sendMu.Lock()
 			close(c.msgs)
+			c.sendMu.Unlock()
 			for msg := range c.msgs {
 				c.push(&mq, msg, wg, ex)
 			}

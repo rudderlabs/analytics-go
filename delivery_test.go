@@ -274,6 +274,7 @@ func TestFlushWaitsForActiveSiblingAndReportsNewRetry(t *testing.T) {
 	var attempts atomic.Int32
 	client, f := newFlushClient(t, Config{
 		BatchSize: 1, DisableGzip: true,
+		ParallelDelivery: true,
 		maxRetryDuration: 400 * time.Millisecond,
 		RetryAfter: func(i int) time.Duration {
 			if i == 0 {
@@ -383,6 +384,7 @@ func TestFlushOrdersRetainedReportsAcrossDeliveries(t *testing.T) {
 	}
 	reports := make(chan report, 8)
 	cli, f := newFlushClient(t, Config{
+		ParallelDelivery: true,
 		maxRetryDuration: 100 * time.Millisecond,
 		RetryAfter:       func(int) time.Duration { return time.Minute },
 		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
