@@ -1,5 +1,18 @@
 # Changelog
 
+## [4.5.3](https://github.com/rudderlabs/analytics-go/compare/v4.5.2...v4.5.3) (2026-12-24)
+
+
+### Bug Fixes
+
+* send userId-only events without a random anonymousId [SDK-7839] ([#120](https://github.com/rudderlabs/analytics-go/issues/120)) ([03a2b55](https://github.com/rudderlabs/analytics-go/commit/03a2b55042353034e2a79f94de891c56da0adf33))
+* stop losing events on node count change and on close [SDK-7841] ([#122](https://github.com/rudderlabs/analytics-go/issues/122)) ([bcb3e6c](https://github.com/rudderlabs/analytics-go/commit/bcb3e6cd7fd52d48d41c89c3886448b5b25d9110))
+
+
+### Miscellaneous
+
+* enforce minimum sdk package test coverage ([#115](https://github.com/rudderlabs/analytics-go/issues/115)) ([2921fcf](https://github.com/rudderlabs/analytics-go/commit/2921fcf2b19067c723c2ca12289c18b5a27c8cc5))
+
 ## [4.5.2](https://github.com/rudderlabs/analytics-go/compare/v4.5.1...v4.5.2) (2026-12-02)
 
 
