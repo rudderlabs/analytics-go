@@ -3,16 +3,18 @@ package analytics
 import "sync"
 
 type executor struct {
-	queue chan func()
-	mutex sync.Mutex
-	size  int
-	cap   int
+	queue    chan func()
+	mutex    sync.Mutex
+	size     int
+	cap      int
+	parallel bool
 }
 
-func newExecutor(cap int) *executor {
+func newExecutor(cap int, parallel bool) *executor {
 	e := &executor{
-		queue: make(chan func(), 1),
-		cap:   cap,
+		queue:    make(chan func(), cap),
+		cap:      cap,
+		parallel: parallel,
 	}
 	go e.loop()
 	return e
@@ -37,7 +39,11 @@ func (e *executor) close() {
 
 func (e *executor) loop() {
 	for task := range e.queue {
-		go e.run(task)
+		if e.parallel {
+			go e.run(task)
+		} else {
+			e.run(task)
+		}
 	}
 }
 

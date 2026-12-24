@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -71,11 +72,13 @@ type client struct {
 	shutdown     chan struct{}
 	totalNodes   atomic.Int64
 	requestSlots chan struct{}
+	closeFailure atomic.Pointer[error]
 
 	// The loop snapshots pending deliveries after draining messages accepted before Flush.
 	flushes   chan chan []*delivery
 	pendingMu sync.Mutex
-	pending   map[*delivery]struct{}
+	pending   map[*delivery]uint64
+	nextBatch uint64
 	reports   reportQueue
 
 	// This HTTP client is used to send requests to the backend, it uses the
@@ -112,7 +115,7 @@ func NewWithConfig(writeKey string, config Config) (cli Client, err error) {
 		quit:         make(chan struct{}),
 		shutdown:     make(chan struct{}),
 		flushes:      make(chan chan []*delivery, 1),
-		pending:      make(map[*delivery]struct{}),
+		pending:      make(map[*delivery]uint64),
 		http:         makeHttpClient(config.Transport),
 	}
 	c.totalNodes.Store(1)
@@ -363,7 +366,9 @@ func (c *client) Flush(ctx context.Context) error {
 		pending = c.pendingDeliveries()
 	}
 	for _, d := range pending {
-		d.wait(wait, deadline)
+		if d.wait(wait, deadline) && !c.ParallelDelivery {
+			break
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -381,13 +386,17 @@ func (c *client) pendingDeliveries() []*delivery {
 	for d := range c.pending {
 		pending = append(pending, d)
 	}
+	sort.Slice(pending, func(left, right int) bool {
+		return c.pending[pending[left]] < c.pending[pending[right]]
+	})
 	return pending
 }
 
 func (c *client) sendAsync(msgs []message, wg *sync.WaitGroup, ex *executor) {
 	d := newDelivery()
 	c.pendingMu.Lock()
-	c.pending[d] = struct{}{}
+	c.pending[d] = c.nextBatch
+	c.nextBatch++
 	c.pendingMu.Unlock()
 	finish := func() {
 		d.finish()
@@ -401,11 +410,19 @@ func (c *client) sendAsync(msgs []message, wg *sync.WaitGroup, ex *executor) {
 	if !ex.do(func() {
 		defer finish()
 		defer c.recoverSendPanic()
+		if err := c.closeFailure.Load(); err != nil {
+			c.errorf("%d messages dropped after 0 attempts (%s): %v", len(msgs), DeliveryTerminal, *err)
+			c.notifyFailure(msgs, newDeliveryError(DeliveryTerminal, *err, 0, time.Time{}))
+			return
+		}
 		c.sendBatch(d, msgs)
 	}) {
 		c.errorf("sending messages failed - %s", ErrTooManyRequests)
-		c.notifyFailure(msgs, newDeliveryError(DeliveryQueueFull, ErrTooManyRequests, 0, time.Time{}))
-		finish()
+		// Not on the client loop, or a callback that calls Enqueue can block it.
+		go func() {
+			defer finish()
+			c.notifyFailure(msgs, newDeliveryError(DeliveryQueueFull, ErrTooManyRequests, 0, time.Time{}))
+		}()
 	}
 }
 
@@ -507,11 +524,23 @@ func (c *client) clusterNodeCount(ctx context.Context) (int, error) {
 	return int(nodeCount), nil
 }
 
-func (c *client) getMarshalled(msgs []message) ([]byte, error) {
-	nodeBatch, err := json.Marshal(batch{
-		Messages: msgs,
-	})
-	return nodeBatch, err
+func (c *client) getMarshalled(msgs []message, retry bool) ([]byte, error) {
+	if retry {
+		sentAt, err := c.now().MarshalJSON()
+		if err != nil {
+			return nil, err
+		}
+		// Retained callbacks can read msgs, and the application can edit its maps.
+		patched := make([]message, len(msgs))
+		for i, msg := range msgs {
+			patched[i].json, err = jsonparser.Set(msg.json, sentAt, "sentAt")
+			if err != nil {
+				return nil, err
+			}
+		}
+		msgs = patched
+	}
+	return json.Marshal(batch{Messages: msgs})
 }
 
 func (c *client) isClosing() bool {
@@ -704,7 +733,7 @@ func (c *client) loop() {
 	tick := time.NewTicker(c.Interval)
 	defer tick.Stop()
 
-	ex := newExecutor(c.maxConcurrentRequests)
+	ex := newExecutor(c.maxConcurrentRequests, c.ParallelDelivery)
 	defer ex.close()
 
 	mq := messageQueue{

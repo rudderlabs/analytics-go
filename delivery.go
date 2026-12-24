@@ -95,7 +95,7 @@ func (d *delivery) finish() {
 	d.signal()
 }
 
-func (d *delivery) wait(wait context.Context, deadline time.Time) {
+func (d *delivery) wait(wait context.Context, deadline time.Time) (held bool) {
 	for {
 		d.mu.Lock()
 		deferred := len(d.nodes) > 0
@@ -105,15 +105,15 @@ func (d *delivery) wait(wait context.Context, deadline time.Time) {
 				break
 			}
 		}
-		ready, changed := d.done || deferred, d.changed
+		done, changed := d.done, d.changed
 		d.mu.Unlock()
-		if ready {
-			return
+		if done || deferred {
+			return deferred && !done
 		}
 		select {
 		case <-changed:
 		case <-wait.Done():
-			return
+			return false
 		}
 	}
 }
@@ -246,10 +246,12 @@ func (c *client) sendNode(d *delivery, n *nodeDelivery, k, total int, h retryHis
 		c.errorf("%d messages dropped after %d attempts (%s): %v", len(n.msgs), h.attempts, kind, err)
 		d.complete(c, n, newDeliveryError(kind, err, h.attempts, h.started))
 	}
-	body, err := c.getMarshalled(n.msgs)
-	if err != nil {
-		fail(DeliveryTerminal, err)
-		return
+	failRetry := func(kind DeliveryKind, failedWhileClosing bool) {
+		err := h.lastErr
+		if failedWhileClosing {
+			c.closeFailure.Store(&err)
+		}
+		fail(kind, err)
 	}
 	for {
 		if !h.started.IsZero() && time.Since(h.started) >= c.maxElapsedTime {
@@ -257,6 +259,11 @@ func (c *client) sendNode(d *delivery, n *nodeDelivery, k, total int, h retryHis
 				h.lastErr = context.DeadlineExceeded
 			}
 			fail(DeliveryRetryExhausted, h.lastErr)
+			return
+		}
+		body, err := c.getMarshalled(n.msgs, h.attempts > 0)
+		if err != nil {
+			fail(DeliveryTerminal, err)
 			return
 		}
 		started, err := c.post(&h, body, k, total)
@@ -268,6 +275,8 @@ func (c *client) sendNode(d *delivery, n *nodeDelivery, k, total int, h retryHis
 			d.complete(c, n, nil)
 			return
 		}
+		// Only a new failed attempt can stop the ordered shutdown drain.
+		failedWhileClosing := started && !c.ParallelDelivery && c.isClosing()
 		// A slot wait never overwrites the result of a real HTTP attempt.
 		if started || h.lastErr == nil {
 			h.lastErr = err
@@ -280,7 +289,7 @@ func (c *client) sendNode(d *delivery, n *nodeDelivery, k, total int, h retryHis
 		}
 		limit := h.started.Add(c.maxElapsedTime)
 		if h.attempts >= maxAttempts || !time.Now().Before(limit) {
-			fail(DeliveryRetryExhausted, h.lastErr)
+			failRetry(DeliveryRetryExhausted, failedWhileClosing)
 			return
 		}
 		var delay time.Duration
@@ -295,7 +304,7 @@ func (c *client) sendNode(d *delivery, n *nodeDelivery, k, total int, h retryHis
 		}
 		next := time.Now().Add(delay)
 		if !next.Before(limit) {
-			fail(DeliveryRetryExhausted, h.lastErr)
+			failRetry(DeliveryRetryExhausted, failedWhileClosing)
 			return
 		}
 		d.schedule(n, h, next)
@@ -310,7 +319,7 @@ func (c *client) sendNode(d *delivery, n *nodeDelivery, k, total int, h retryHis
 			}
 		}
 		if c.isClosing() && !(resize && delay == 0 && time.Since(h.started) < c.maxRetryDuration) {
-			fail(DeliveryTerminal, h.lastErr)
+			failRetry(DeliveryTerminal, failedWhileClosing)
 			return
 		}
 		d.schedule(n, h, time.Time{})

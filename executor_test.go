@@ -8,13 +8,13 @@ import (
 
 func TestExecutorClose(t *testing.T) {
 	// Simply make sure that nothing raises a panic nor blocks.
-	ex := newExecutor(1)
+	ex := newExecutor(1, true)
 	ex.close()
 }
 
 func TestExecutorSimple(t *testing.T) {
 	wg := &sync.WaitGroup{}
-	ex := newExecutor(1)
+	ex := newExecutor(1, true)
 	defer ex.close()
 
 	wg.Add(1)
@@ -30,7 +30,7 @@ func TestExecutorSimple(t *testing.T) {
 
 func TestExecutorMulti(t *testing.T) {
 	wg := &sync.WaitGroup{}
-	ex := newExecutor(3)
+	ex := newExecutor(3, true)
 	defer ex.close()
 
 	// Schedule a couple of tasks to fill the executor.
